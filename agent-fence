@@ -1,21 +1,33 @@
 #!/bin/bash
-# Run a coding agent through LiteLLM without giving it the real key.
+# Run a coding agent without giving it your real API keys.
 set -euo pipefail
 
 SERVICE=agent-fence
-URL_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/agent-fence/url"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-fence"
+URL_FILE="$CONFIG_DIR/url"
 
 usage() {
   cat <<'USAGE'
 Usage:
   agent-fence setup <litellm-url>             save the URL, then ask for the key
+  agent-fence add <name> [--host HOST] [--header NAME]
+                                              save another web API key
   agent-fence [options] <agent> [args...]     run an agent
 
 Agents:
   pi, codex        use LiteLLM; never see the real key
   claude, cursor   keep their own login; sandbox only
 
+Secrets for "add":
+  jira             needs --host; read-only
+  sentry           read-only
+  npm              use a read-only token
+  any other name   needs --host; sent as a Bearer token, or as is in --header
+
 Options:
+  --with NAME      let the agent use a saved key (repeatable)
+  --with github    use your gh login, for the current repo only
+  --github-full    use your gh login for everything it can reach
   --block-env      block .env, .env.* and .js.env files in the project
   --limit-net      allow only approved sites
   --site HOST      approve one more site (repeatable, turns on --limit-net)
@@ -36,21 +48,66 @@ setup() {
   local url="${1%/}"
   valid_url "$url" || die "use an https:// URL (http:// works only for localhost)"
   [[ "$url" == */v1 ]] || url="$url/v1"
-  mkdir -p "$(dirname "$URL_FILE")"
+  mkdir -p "$CONFIG_DIR"
   printf '%s\n' "$url" > "$URL_FILE"
-  security delete-generic-password -s "$SERVICE" -a litellm >/dev/null 2>&1 || true
+  save_key litellm
+}
+
+save_key() {
+  security delete-generic-password -s "$SERVICE" -a "$1" >/dev/null 2>&1 || true
   # -T "" trusts no app, so macOS asks before anything reads the key.
-  security add-generic-password -s "$SERVICE" -a litellm -T "" -w
+  security add-generic-password -s "$SERVICE" -a "$1" -T "" -w
   echo "Saved. When macOS asks for access, click Allow, not Always Allow."
 }
 
-block_env=false limit_net=false keychain_only=false print_profile=false
-sites=()
+valid_name() { [[ "$1" =~ ^[a-z][a-z0-9_]*$ ]]; }
+
+add() {
+  local name="${1:-}" host='' header=Authorization format='Bearer {}' mode=header read_only=false var
+  valid_name "$name" || die "usage: agent-fence add <name> (lowercase letters, digits and _)"
+  case "$name" in
+    litellm) die "use 'agent-fence setup <litellm-url>' for LiteLLM" ;;
+    github) die "GitHub uses your gh login; run 'agent-fence --with github <agent>'" ;;
+  esac
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --host) host="${2:-}" ;;
+      --header) header="${2:-}"; format='{}' ;;
+      *) die "unknown option for add: $1" ;;
+    esac
+    [ $# -ge 2 ] || die "$1 needs a value"
+    shift 2
+  done
+  [[ "$header" =~ ^[A-Za-z0-9-]+$ ]] || die "bad header name: $header"
+  var="$(printf %s "$name" | tr '[:lower:]' '[:upper:]')_API_KEY"
+  case "$name" in
+    jira) mode=basic_auth read_only=true var=JIRA_TOKEN; echo "Enter the key as you@example.com:token" ;;
+    sentry) host="${host:-sentry.io}" read_only=true var=SENTRY_AUTH_TOKEN ;;
+    npm) host="${host:-registry.npmjs.org}" var=NPM_TOKEN ;;
+  esac
+  [ -n "$host" ] || die "$name needs --host, for example --host api.example.com"
+  [[ "$host" == *://* ]] || host="https://$host"
+  host="${host%/}"
+  valid_url "$host" || die "use an https:// address (http:// works only for localhost)"
+  mkdir -p "$CONFIG_DIR/secrets"
+  jq -n --arg url "$host" --arg header "$header" --arg format "$format" --arg mode "$mode" \
+    --arg var "$var" --argjson read_only "$read_only" '$ARGS.named' > "$CONFIG_DIR/secrets/$name.json"
+  save_key "$name"
+}
+
+block_env=false limit_net=false keychain_only=false print_profile=false github=
+sites=() secrets=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --block-env) block_env=true ;;
     --limit-net) limit_net=true ;;
     --site) [ -n "${2:-}" ] || die "--site needs a host"; sites+=("$2"); limit_net=true; shift ;;
+    --with)
+      [ -n "${2:-}" ] || die "--with needs a name"
+      if [ "$2" = github ]; then github="${github:-repo}"; else secrets+=("$2"); fi
+      shift ;;
+    --github-full) github=full ;;
     --keychain-only) keychain_only=true ;;
     --print-profile) print_profile=true ;;
     -h|--help) usage; exit 0 ;;
@@ -61,7 +118,7 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || { usage >&2; exit 1; }
 agent=$1; shift
-if [ "$agent" = setup ]; then setup "$@"; exit; fi
+case "$agent" in setup|add) "$agent" "$@"; exit ;; esac
 
 rw=() ro=("$HOME/.asdf" "$HOME/.asdfrc" "$HOME/.tool-versions") bypass=()
 uses_litellm=false
@@ -116,9 +173,68 @@ fi
 if $keychain_only; then
   $uses_litellm || die "--keychain-only is for pi and codex; $agent does not use the LiteLLM key"
   ! $block_env && ! $limit_net && ! $print_profile || die "--keychain-only has no sandbox, so it cannot block files or sites"
+  [ -z "$github" ] && [ ${#secrets[@]} -eq 0 ] || die "--keychain-only works only with the LiteLLM key"
   LITELLM_API_KEY=$(security find-generic-password -s "$SERVICE" -a litellm -w) || die "could not read the key from Keychain"
   export LITELLM_API_KEY LITELLM_BASE_URL="$url"
   exec "${cmd[@]}"
+fi
+
+# nono routes: requests to each address get the real key outside the sandbox.
+routes='{}' captures='{}' set_vars='{}'
+route() { routes=$(jq -n --argjson all "$routes" --arg name "$1" --argjson route "$2" '$all + {($name): $route}'); }
+# Exported keys would reach the agent, or override the temporary tokens.
+unset_vars=(LITELLM_API_KEY LITELLM_BASE_URL GH_TOKEN GITHUB_TOKEN)
+
+if $uses_litellm; then
+  route litellm "$(jq -n --arg url "$url" --arg key "keyring://$SERVICE/litellm" \
+    '{upstream: $url, credential_key: $key, env_var: "LITELLM_API_KEY"}')"
+fi
+
+npm_host=
+for name in ${secrets[@]+"${secrets[@]}"}; do
+  valid_name "$name" || die "bad secret name: $name"
+  file="$CONFIG_DIR/secrets/$name.json"
+  [ -r "$file" ] || die "no secret named $name; run 'agent-fence add $name' first"
+  route "$name" "$(jq --arg key "keyring://$SERVICE/$name" '
+    {upstream: .url, credential_key: $key, env_var: .var, inject_mode: .mode}
+    + if .mode == "header" then {inject_header: .header, credential_format: .format} else {} end
+    + if .read_only then {endpoint_rules: [{method: "GET", path: "/**"}]} else {} end' "$file")"
+  unset_vars+=("$(jq -r .var "$file")")
+  host=$(jq -r '.url | sub("^https?://"; "")' "$file")
+  sites+=("${host%%[:/]*}")
+  if [ "$name" = npm ]; then npm_host=$host; fi
+done
+
+if [ -n "$github" ]; then
+  gh_bin=$(command -v gh) || die "gh is missing; run: brew install gh"
+  repo=
+  if [ "$github" = repo ]; then
+    remote=$(git remote get-url origin 2>/dev/null) || die "--with github needs a repo with an origin remote"
+    remote="${remote%/}"; remote="${remote%.git}"
+    [[ "$remote" =~ ^(git@github\.com:|ssh://git@github\.com/|https://([^/@]+@)?github\.com/)([A-Za-z0-9_-]+/[A-Za-z0-9_.-]+)$ ]] ||
+      die "origin is not a GitHub repo"
+    repo="${BASH_REMATCH[3]}"
+    # The agent can edit origin, so show which repo it gets.
+    echo "agent-fence: GitHub access to $repo only" >&2
+  else
+    echo "agent-fence: GitHub access to everything your gh login can reach" >&2
+  fi
+  # A request that matches no rule is sent without the real login.
+  route github_api "$(jq -n --arg repo "$repo" '
+    {upstream: "https://api.github.com", credential_key: "cmd://github_api", env_var: "GH_TOKEN", phantom_format: "ghp_{}"}
+    + if $repo == "" then {} else {endpoint_rules: ((["", "/**"] | map({method: "GET", path: "/repos/\($repo)\(.)"}))
+      + (["/pulls", "/issues/*/comments", "/pulls/*/comments", "/pulls/*/comments/*/replies"]
+         | map({method: "POST", path: "/repos/\($repo)\(.)"})))} end')"
+  route github_git "$(jq -n --arg repo "$repo" '
+    {upstream: "https://github.com", credential_key: "cmd://github_git", env_var: "AGENT_FENCE_GIT_TOKEN", inject_mode: "basic_auth"}
+    + if $repo == "" then {} else {endpoint_rules: ["/\($repo)", "/\($repo).git" | (
+        {method: "GET", path: "\(.)/info/refs"},
+        {method: "POST", path: "\(.)/git-upload-pack"},
+        {method: "POST", path: "\(.)/git-receive-pack"})]} end')"
+  # shellcheck disable=SC2016
+  captures=$(jq -n --arg gh "$gh_bin" '{
+    github_api: {command: [$gh, "auth", "token"]},
+    github_git: {command: ["/bin/sh", "-c", "printf x-access-token:%s \"$(\"$0\" auth token)\"", $gh]}}')
 fi
 
 deny=()
@@ -135,7 +251,7 @@ existing() { local kind=$1 p; shift; for p in "$@"; do if [ "$kind" "$p" ]; then
 
 profile() {
   jq -n \
-    --arg url "$url" --arg key "keyring://$SERVICE/litellm" \
+    --argjson routes "$routes" --argjson captures "$captures" --argjson set_vars "$set_vars" \
     --arg allow "$(existing -d "${rw[@]}")" --arg allow_file "$(existing -f "${rw[@]}")" \
     --arg read "$(existing -d "${ro[@]}")" --arg read_file "$(existing -f "${ro[@]}")" \
     --arg bypass "$(lines ${bypass[@]+"${bypass[@]}"})" \
@@ -152,19 +268,49 @@ profile() {
         read: ($read | list), read_file: ($read_file | list),
         bypass_protection: ($bypass | list), deny: ($deny | list)
       },
-      network: ({allow_domain: ($sites | list)} + if $url == "" then {} else {
-        credentials: ["litellm"],
-        custom_credentials: {litellm: {upstream: $url, credential_key: $key, env_var: "LITELLM_API_KEY"}}
+      network: ({allow_domain: ($sites | list)} + if $routes == {} then {} else {
+        credentials: ($routes | keys_unsorted),
+        custom_credentials: $routes
       } end)
-    }'
+    }
+    + if $captures == {} then {} else {credential_capture: $captures} end
+    + if $set_vars == {} then {} else {environment: {set_vars: $set_vars}} end'
 }
 
 if $print_profile; then profile; exit; fi
 command -v nono >/dev/null || die "nono is missing; run: brew install nono"
 
-# An exported key would reach claude and cursor, or override the temporary token.
-unset LITELLM_API_KEY LITELLM_BASE_URL
+unset "${unset_vars[@]}"
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/profile.json"; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/profile.json" "$tmp/npmrc"; rmdir "$tmp"' EXIT
+
+if [ -n "$npm_host" ]; then
+  # npm fills in the temporary token itself; the file holds no key.
+  # shellcheck disable=SC2016
+  printf '//%s/:_authToken=${NPM_TOKEN}\n' "$npm_host" > "$tmp/npmrc"
+  ro+=("$tmp/npmrc")
+  export NPM_CONFIG_USERCONFIG="$tmp/npmrc"
+fi
+
+if [ -n "$github" ]; then
+  # gh cannot read its own config in the sandbox. Only the agent gets this empty one.
+  set_vars='{"GH_CONFIG_DIR": "/var/empty"}'
+  n=0
+  git_config() { export "GIT_CONFIG_KEY_$n=$1" "GIT_CONFIG_VALUE_$n=$2"; n=$((n + 1)); export GIT_CONFIG_COUNT=$n; }
+  # The sandbox blocks ~/.ssh, so SSH remotes go through https.
+  git_config url.https://github.com/.insteadOf git@github.com:
+  git_config url.https://github.com/.insteadOf ssh://git@github.com/
+  git_config credential.helper ''
+  # shellcheck disable=SC2016
+  git_config credential.https://github.com.helper '!f() { echo username=x-access-token; echo "password=$AGENT_FENCE_GIT_TOKEN"; }; f'
+  # nono does not ask git for a login, so git must send it first.
+  if [ -n "$repo" ]; then
+    git_config "http.https://github.com/$repo.proactiveAuth" basic
+    git_config "http.https://github.com/$repo.git.proactiveAuth" basic
+  else
+    git_config http.https://github.com.proactiveAuth basic
+  fi
+fi
+
 profile > "$tmp/profile.json"
 nono run --silent --allow-cwd --profile "$tmp/profile.json" -- "${cmd[@]}"

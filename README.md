@@ -1,8 +1,8 @@
 # agent-fence
 
-Run coding agents on macOS without giving them your LiteLLM key.
+Run coding agents on macOS without giving them your LiteLLM key or other web API keys.
 
-The key stays in macOS Keychain. [nono](https://github.com/nolabs-ai/nono) runs the agent in the macOS sandbox and gives it a temporary token. A local proxy outside the sandbox swaps that token for the real key.
+Keys stay in macOS Keychain. [nono](https://github.com/nolabs-ai/nono) runs the agent in the macOS sandbox and gives it a temporary token. A local proxy outside the sandbox swaps each token for the real key.
 
 | Agent | Uses LiteLLM | Notes |
 |---|---|---|
@@ -35,13 +35,71 @@ Options go before the agent name. Everything after it goes to the agent.
 
 To make options permanent, use an alias: `alias pif='agent-fence --block-env --limit-net pi'`
 
+## Other keys
+
+Save a key once, then turn it on for each run with `--with`. Agents get no saved key unless you ask.
+
+```bash
+agent-fence add jira --host yourcompany.atlassian.net      # enter you@example.com:token
+agent-fence add sentry                                     # --host for another Sentry address
+agent-fence add npm
+agent-fence add myapi --host api.example.com               # sent as a Bearer token
+agent-fence add other --host api.example.org --header X-Api-Key
+
+agent-fence --with jira --with sentry claude
+```
+
+| Name | The agent uses | Limit |
+|---|---|---|
+| `jira` | `curl -u "x:$JIRA_TOKEN" "$JIRA_BASE_URL/rest/api/3/..."` | GET requests only |
+| `sentry` | `SENTRY_AUTH_TOKEN`, `SENTRY_BASE_URL` | GET requests only |
+| `npm` | `NPM_TOKEN`; npm needs no setup | Create a read-only token at npm |
+| any other | `<NAME>_API_KEY`, `<NAME>_BASE_URL` | None |
+
+Yarn 4 needs this line in `.yarnrc.yml`: `npmAuthToken: "${NPM_TOKEN:-}"`
+
+Remove a key:
+
+```bash
+security delete-generic-password -s agent-fence -a jira
+rm ~/.config/agent-fence/secrets/jira.json
+```
+
+## GitHub
+
+`--with github` uses your `gh` login, so there is nothing to add. It works only for the repo in the `origin` remote, which is printed at the start. Check it: an agent can edit `origin` during a run.
+
+- **Allowed:** read the repo, fetch, push, open PRs, and comment.
+- **No login for:** other private repos, merging, reviewing, deleting, releases, settings, and GraphQL.
+
+Commands such as `gh pr create` use GraphQL, so they fail. Use the API instead:
+
+```bash
+gh api repos/OWNER/REPO/pulls -f title="..." -f head=my-branch -f base=main -f body="..."
+```
+
+`--github-full` removes these limits. The agent can then do anything your `gh` login can do.
+
+**Protect your `main` branch on GitHub.** The tool cannot tell branches apart, so an agent can push to any branch that GitHub lets you push to. It can also change CI workflow files.
+
+## Not supported
+
+The tool can hide only keys that are sent in web request headers. It does not support:
+
+- SSH keys
+- Database passwords
+- Seed phrases, and wallet or app-signing keys. Never give these to an agent.
+- Encryption keys and client certificates
+- Logins that agents store themselves, such as in `~/.pi`
+- Keys built into an app, such as an Infura key in a mobile app. Run those builds yourself and use `--block-env` for agents.
+
 ## Limits
 
 - By default the agent can read project `.env` files and reach any site. Turn on both options for untrusted work.
-- The agent can still spend through LiteLLM while it runs. Use a key with a budget and an expiry date.
+- The agent can still use every key you turn on, including spending through LiteLLM. Use keys with small permissions, a budget and an expiry date.
 - The agent can read and change its own folder (such as `~/.pi`), including logins stored there. A change there also affects later runs outside the sandbox.
 - `--keychain-only` hides the key from files and shell history only. The agent can read it.
-- Cursor can ask Keychain for your LiteLLM key. macOS shows a prompt first.
+- Cursor can ask Keychain for any saved key. macOS shows a prompt first.
 - The sandbox shares the macOS kernel. Use a virtual machine for code you do not trust. Keep nono updated.
 
 ## Test
