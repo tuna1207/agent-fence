@@ -4,7 +4,10 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 t=$(cd "$(mktemp -d)" && pwd -P)
-trap 'kill "${server:-}" 2>/dev/null' EXIT
+trap 'kill "${server:-}" 2>/dev/null; gpgconf --kill gpg-agent' EXIT
+# A throwaway GPG key, so the tests never use yours.
+export GNUPGHOME="$t/gnupg"; mkdir -m 700 "$GNUPGHOME"
+gpg --batch -q --passphrase '' --quick-gen-key 'Test <test@example.com>' ed25519 sign never 2>/dev/null
 mkdir -p "$t/bin" "$t/project/bin" "$t/config/agent-fence"
 fails=0
 check() { if grep -qE -- "$3" "$2"; then echo "ok    $1"; else echo "FAIL  $1"; sed 's/^/      /' "$2"; fails=$((fails + 1)); fi; }
@@ -59,6 +62,14 @@ if [ "${1:-}" = tamper ]; then
   try ssh-agent env SSH_AUTH_SOCK="$2" ssh-add -l
   exit
 fi
+if [ "${1:-}" = commit ]; then
+  echo "$2" > signed.txt; git add signed.txt; git commit -qm "$2"
+  echo "signature: $(git cat-file commit HEAD | grep -oE 'BEGIN (PGP|SSH) SIGNATURE')"
+  echo "ssh key file: $(cat "$3/agent-fence/signing_key" 2>&1 | head -1)"
+  echo "gpg keys: $(ls "$4/private-keys-v1.d" 2>&1 | head -1)"
+  echo "gpg export: $(gpg --batch --export-secret-keys 2>&1 | tr '\n' ' ')"
+  exit
+fi
 [ "${1:-}" = secrets ] || exec "$(dirname "$0")/pi" "$@"
 env | grep -E '^(JIRA_TOKEN|SENTRY_AUTH_TOKEN|MYAPI_API_KEY|GH_TOKEN|GITHUB_TOKEN|NPM_TOKEN)=' | sort
 echo "npmrc: $(cat "$NPM_CONFIG_USERCONFIG" 2>&1)"
@@ -91,6 +102,7 @@ chmod +x "$t/bin/"* "$t/project/bin/"*
 echo a > "$t/project/a.txt"; echo A=1 > "$t/project/.env"; echo B=2 > "$t/project/.js.env"
 cd "$t/project" || exit 1
 git init -q -b base . && git remote add origin git@github.com:acme/app.git
+git config user.signingKey test@example.com; git config user.email test@example.com; git config gpg.format openpgp
 git config core.hooksPath .husky/_ && mkdir -p .husky/_
 git add a.txt && git -c commit.gpgSign=false commit -qm first
 export XDG_CONFIG_HOME="$t/config" PATH="$t/bin:$t/project/bin:$PATH" LITELLM_API_KEY=sk-exported GITHUB_TOKEN=gh-exported
@@ -198,6 +210,26 @@ POST https://github.com/acme/app.git/git-upload-pack
 POST https://github.com/acme/app.git/git-receive-pack
 RULES
 if diff "$t/expected" "$t/rules"; then echo "ok    GitHub rules are exactly as expected"; else echo "FAIL  GitHub rules are exactly as expected"; fails=$((fails + 1)); fi
+
+printf '#!/bin/bash\necho sk-real-fake\n' > "$t/bin/security"
+cfg="$t/config"
+fence gpg claude commit gpg "$cfg" "$GNUPGHOME"
+check "agents sign with GPG by default" "$t/gpg" '^signature: BEGIN PGP SIGNATURE$'
+check "the user is told about it" "$t/gpg" 'can sign as you'
+check "agent cannot read GPG private keys" "$t/gpg" '^gpg keys: .*not permitted'
+check "agent cannot export GPG private keys" "$t/gpg" '^gpg export: .*(Forbidden|nothing exported)'
+if git verify-commit HEAD 2>/dev/null; then echo "ok    the GPG signature is valid"; else echo "FAIL  the GPG signature is valid"; fails=$((fails + 1)); fi
+fence unsigned --sign off claude commit off "$cfg" "$GNUPGHOME"; check "--sign off makes unsigned commits" "$t/unsigned" '^signature: $'
+fence nokey --sign key claude; check "--sign key needs a key" "$t/nokey" "run 'agent-fence signing key'"
+fence signing signing key; check "signing key prints the public key" "$t/signing" '^ssh-ed25519 '
+fence sshsign claude commit key "$cfg" "$GNUPGHOME"
+check "agents sign with their own key" "$t/sshsign" '^signature: BEGIN SSH SIGNATURE$'
+check "agent cannot read its signing key" "$t/sshsign" '^ssh key file: .*not permitted'
+fence signoff signing off; fence unsigned2 claude commit off2 "$cfg" "$GNUPGHOME"; check "signing off is remembered" "$t/unsigned2" '^signature: $'
+fence signgpg signing gpg; git config user.signingKey nobody@example.com
+fence missing claude commit missing "$cfg" "$GNUPGHOME"; check "a missing GPG key gives a warning, not a failure" "$t/missing" 'commits will be unsigned: GPG has no key'
+fence missing2 --sign gpg claude; check "--sign gpg fails if GPG cannot sign" "$t/missing2" 'cannot sign with GPG'
+if pgrep -f "ssh-agent -s -a $TMPDIR" >/dev/null; then echo "FAIL  no SSH agent is left running"; fails=$((fails + 1)); else echo "ok    no SSH agent is left running"; fi
 
 # "sign" with a throwaway SSH key, so no GPG prompt opens.
 ssh-keygen -q -t ed25519 -N '' -f "$t/key"

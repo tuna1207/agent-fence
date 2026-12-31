@@ -89,27 +89,40 @@ gh api repos/OWNER/REPO/pulls -f title="..." -f head=my-branch -f base=main -f b
 ## What agents cannot reach
 
 - **Git settings and hooks.** They can run commands outside the sandbox later, so agents can read but not change them. Commit, branch, fetch and push work. `git config`, `git remote add` and branch tracking do not. Use `git push origin HEAD` instead of `git push -u`; with `-u`, the push works but tracking is not saved.
-- **Signing keys.** Commits made by agents are not signed. See [Sign commits](#sign-commits).
+- **Private signing keys.** Agents can ask for signatures, but cannot read a key. See [Signed commits](#signed-commits).
 - **SSH keys**, including through the SSH agent.
 - **Exported variables with key-like names**, such as `*TOKEN*`, `*KEY*`, `*SECRET*` and `*PASSWORD*`. A key with an unusual name can still get through. This also removes keys you export for Claude or Cursor, so log in to them instead.
 
-## Sign commits
+## Signed commits
 
-Tell the agent to commit but not push. Then, in your own terminal:
+> **Warning: by default, agents can sign commits as you with your GPG key.**
+>
+> - A hijacked agent can sign anything as you, and GitHub shows it as **Verified**.
+> - While GPG remembers your passphrase, or if it is saved in Keychain, you see no prompt.
+> - If your key can also decrypt, the agent may be able to decrypt files it can read.
+> - "Verified" no longer means that you reviewed the commit.
+>
+> Use `--sign off` for untrusted work.
+
+| Setting | Who signs | Notes |
+|---|---|---|
+| `agent-fence signing gpg` (default) | The agent, with your GPG key | Commits are unsigned, with a message, if GPG is not set up |
+| `agent-fence signing key` | The agent, with its own key | Still **Verified** as you, but you can revoke this key alone. It cannot decrypt. |
+| `agent-fence signing off` | Nobody | Sign them yourself with `agent-fence sign` |
+
+The setting is saved. To change it for one run, use `--sign gpg`, `--sign key` or `--sign off`.
+
+Agents never see a private key. They reach only GPG's limited socket, which does not export keys, or a private SSH agent that stops with the run.
+
+### Sign after a review
 
 ```bash
-agent-fence sign
+agent-fence --sign off claude     # tell the agent to commit but not push
+agent-fence sign                  # in your own terminal
 git push -u origin HEAD
 ```
 
-`sign` lists the commits that you have not pushed, asks once, and signs them with your normal Git signing key. Review the changes first: your signature says that you approve them. Commits that are already pushed stay as they are, because signing changes commit IDs.
-
-**Why agents do not sign commits themselves.** Signing with your GPG key would need access to your GPG agent. That brings these problems:
-
-- A hijacked agent could sign anything as you, and GitHub would show it as **Verified**.
-- While GPG remembers your passphrase, you may see no prompt.
-- If your key can also decrypt, the agent may be able to decrypt your files.
-- "Verified" would no longer mean that you reviewed the commit.
+`sign` lists the commits that you have not pushed, asks once, and signs them with your normal Git signing key. Commits that are already pushed stay as they are, because signing changes commit IDs.
 
 ## Not supported
 
