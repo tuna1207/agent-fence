@@ -1,0 +1,170 @@
+#!/bin/bash
+# Run a coding agent through LiteLLM without giving it the real key.
+set -euo pipefail
+
+SERVICE=agent-fence
+URL_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/agent-fence/url"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  agent-fence setup <litellm-url>             save the URL, then ask for the key
+  agent-fence [options] <agent> [args...]     run an agent
+
+Agents:
+  pi, codex        use LiteLLM; never see the real key
+  claude, cursor   keep their own login; sandbox only
+
+Options:
+  --block-env      block .env, .env.* and .js.env files in the project
+  --limit-net      allow only approved sites
+  --site HOST      approve one more site (repeatable, turns on --limit-net)
+  --keychain-only  no sandbox: give the agent the real key from Keychain
+  --print-profile  print the nono profile and exit
+USAGE
+}
+
+die() { echo "agent-fence: $*" >&2; exit 1; }
+
+valid_url() {
+  [[ "$1" =~ ^https://[^/[:space:]@]+(/[^[:space:]]*)?$ ||
+     "$1" =~ ^http://(localhost|127\.0\.0\.1)(:[0-9]+)?(/[^[:space:]]*)?$ ]]
+}
+
+setup() {
+  [ $# -eq 1 ] || die "usage: agent-fence setup <litellm-url>"
+  local url="${1%/}"
+  valid_url "$url" || die "use an https:// URL (http:// works only for localhost)"
+  [[ "$url" == */v1 ]] || url="$url/v1"
+  mkdir -p "$(dirname "$URL_FILE")"
+  printf '%s\n' "$url" > "$URL_FILE"
+  security delete-generic-password -s "$SERVICE" -a litellm >/dev/null 2>&1 || true
+  # -T "" trusts no app, so macOS asks before anything reads the key.
+  security add-generic-password -s "$SERVICE" -a litellm -T "" -w
+  echo "Saved. When macOS asks for access, click Allow, not Always Allow."
+}
+
+block_env=false limit_net=false keychain_only=false print_profile=false
+sites=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --block-env) block_env=true ;;
+    --limit-net) limit_net=true ;;
+    --site) [ -n "${2:-}" ] || die "--site needs a host"; sites+=("$2"); limit_net=true; shift ;;
+    --keychain-only) keychain_only=true ;;
+    --print-profile) print_profile=true ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option: $1" ;;
+    *) break ;;
+  esac
+  shift
+done
+[ $# -gt 0 ] || { usage >&2; exit 1; }
+agent=$1; shift
+if [ "$agent" = setup ]; then setup "$@"; exit; fi
+
+rw=() ro=("$HOME/.asdf" "$HOME/.asdfrc" "$HOME/.tool-versions") bypass=()
+uses_litellm=false
+case "$agent" in
+  pi)
+    uses_litellm=true
+    rw=("$HOME/.pi")
+    case "${1:-}" in
+      install|remove|uninstall|update|list|config|auth|mcp) cmd=(pi "$@") ;;
+      *) cmd=(pi --models 'litellm/*' "$@") ;;
+    esac ;;
+  codex)
+    uses_litellm=true
+    rw=("$HOME/.codex" "$HOME/.agents")
+    flags=()
+    if ! $keychain_only; then
+      # nono is the sandbox: a second one inside it fails.
+      flags=(--sandbox danger-full-access --ask-for-approval on-request)
+      # The shared Codex daemon runs outside the sandbox.
+      case "${1:-}" in exec|e|review|login|logout) ;; *) flags+=(--no-daemon) ;; esac
+    fi
+    # nono picks the proxy port at launch, so the URL is read inside the sandbox.
+    # shellcheck disable=SC2016
+    cmd=(/bin/sh -c 'exec codex \
+      -c model_provider=litellm \
+      -c model_providers.litellm.name=LiteLLM \
+      -c "model_providers.litellm.base_url=\"$LITELLM_BASE_URL\"" \
+      -c model_providers.litellm.env_key=LITELLM_API_KEY \
+      -c model_providers.litellm.wire_api=responses "$@"' codex ${flags[@]+"${flags[@]}"} "$@") ;;
+  claude)
+    rw=("$HOME/.claude" "$HOME/.claude.json" "$HOME/.config/anthropic" "$HOME/.local/state/claude" "$HOME/.cache/claude")
+    ro+=("$HOME/.local/share/claude")
+    sites+=(api.anthropic.com claude.ai claude.com platform.claude.com)
+    cmd=(claude "$@") ;;
+  cursor)
+    # Cursor keeps its login in Keychain, so it needs access to it.
+    rw=("$HOME/Library/Keychains" "$HOME/.cursor" "$HOME/.config/cursor")
+    bypass=("$HOME/Library/Keychains")
+    ro+=("$HOME/.local/share/cursor-agent")
+    sites+=(cursor.com "*.cursor.com" "*.cursor.sh")
+    cmd=(cursor-agent "$@") ;;
+  *) die "unknown agent: $agent (use pi, codex, claude or cursor)" ;;
+esac
+
+url=
+if $uses_litellm; then
+  [ -r "$URL_FILE" ] || die "run 'agent-fence setup <litellm-url>' first"
+  url=$(cat "$URL_FILE")
+  valid_url "$url" || die "bad URL in $URL_FILE; run setup again"
+fi
+
+if $keychain_only; then
+  $uses_litellm || die "--keychain-only is for pi and codex; $agent does not use the LiteLLM key"
+  ! $block_env && ! $limit_net && ! $print_profile || die "--keychain-only has no sandbox, so it cannot block files or sites"
+  LITELLM_API_KEY=$(security find-generic-password -s "$SERVICE" -a litellm -w) || die "could not read the key from Keychain"
+  export LITELLM_API_KEY LITELLM_BASE_URL="$url"
+  exec "${cmd[@]}"
+fi
+
+deny=()
+if $block_env; then deny=("**/.env" "**/.env.*" "**/.js.env"); fi
+if $limit_net; then
+  sites+=(github.com api.github.com "*.githubusercontent.com" registry.npmjs.org registry.yarnpkg.com)
+else
+  sites=()
+fi
+
+lines() { [ $# -eq 0 ] || printf '%s\n' "$@"; }
+# Prints the existing paths of one kind: -d for folders, -f for files.
+existing() { local kind=$1 p; shift; for p in "$@"; do if [ "$kind" "$p" ]; then echo "$p"; fi; done; }
+
+profile() {
+  jq -n \
+    --arg url "$url" --arg key "keyring://$SERVICE/litellm" \
+    --arg allow "$(existing -d "${rw[@]}")" --arg allow_file "$(existing -f "${rw[@]}")" \
+    --arg read "$(existing -d "${ro[@]}")" --arg read_file "$(existing -f "${ro[@]}")" \
+    --arg bypass "$(lines ${bypass[@]+"${bypass[@]}"})" \
+    --arg deny "$(lines ${deny[@]+"${deny[@]}"})" \
+    --arg sites "$(lines ${sites[@]+"${sites[@]}"})" '
+    def list: split("\n") | map(select(. != ""));
+    {
+      extends: "default",
+      meta: {name: "agent-fence"},
+      groups: {include: ["node_runtime", "python_runtime", "git_config", "user_caches_macos"]},
+      workdir: {access: "readwrite"},
+      filesystem: {
+        allow: ($allow | list), allow_file: ($allow_file | list),
+        read: ($read | list), read_file: ($read_file | list),
+        bypass_protection: ($bypass | list), deny: ($deny | list)
+      },
+      network: ({allow_domain: ($sites | list)} + if $url == "" then {} else {
+        credentials: ["litellm"],
+        custom_credentials: {litellm: {upstream: $url, credential_key: $key, env_var: "LITELLM_API_KEY"}}
+      } end)
+    }'
+}
+
+if $print_profile; then profile; exit; fi
+command -v nono >/dev/null || die "nono is missing; run: brew install nono"
+
+# An exported key would reach claude and cursor, or override the temporary token.
+unset LITELLM_API_KEY LITELLM_BASE_URL
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/profile.json"; rmdir "$tmp"' EXIT
+profile > "$tmp/profile.json"
+nono run --silent --allow-cwd --profile "$tmp/profile.json" -- "${cmd[@]}"
