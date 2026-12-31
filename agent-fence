@@ -261,6 +261,7 @@ if $no_sandbox; then
   if $block_env || $limit_net || $print_profile; then die "--no-sandbox has no sandbox, so it cannot block files or sites"; fi
   if [ -n "$github" ] || [ ${#secrets[@]} -gt 0 ]; then die "--no-sandbox works only with the LiteLLM key"; fi
   [ -z "$sign_mode" ] || die "--no-sandbox has no sandbox; git uses your own signing settings"
+  [ -z "${BW_SESSION:-}" ] || echo "agent-fence: the agent gets BW_SESSION and can read your Bitwarden vault (run 'bw lock' first)" >&2
   if [ -n "$ref" ]; then
     find_op
     LITELLM_API_KEY=$(/bin/sh -c "$OP_READ" "$op_bin" "$ref") || die "could not read the key from 1Password"
@@ -475,7 +476,7 @@ profile() {
       } end),
       environment: {
         case_insensitive_vars: true,
-        deny_vars: ["*TOKEN*", "*KEY*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "*_PAT", "*_DSN", "DATABASE_URL", "SSH_AUTH_SOCK", "OP_SESSION*"],
+        deny_vars: ["*TOKEN*", "*KEY*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "*_PAT", "*_DSN", "DATABASE_URL", "SSH_AUTH_SOCK", "OP_SESSION*", "BW_SESSION"],
         set_vars: $set_vars
       },
       # One approved 1Password prompt opens every item, so agents never reach the app.

@@ -118,6 +118,7 @@ gh api repos/OWNER/REPO/pulls -f title="..." -f head=my-branch -f base=main -f b
 - **Private signing keys.** Agents can ask for signatures, but cannot read a key. See [Signed commits](#signed-commits).
 - **SSH keys**, including through the SSH agent.
 - **The 1Password app**, including through the `op` command. `--no-sandbox` cannot block this.
+- **Your Bitwarden session.** `BW_SESSION` is removed. With `--no-sandbox`, the agent gets it and can read your whole vault, so run `bw lock` first.
 - **Exported variables with key-like names**, such as `*TOKEN*`, `*KEY*`, `*SECRET*` and `*PASSWORD*`. A key with an unusual name can still get through. This also removes keys you export for Claude or Cursor, so log in to them instead.
 
 ## Signed commits
