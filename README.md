@@ -100,6 +100,7 @@ gh api repos/OWNER/REPO/pulls -f title="..." -f head=my-branch -f base=main -f b
 - **Git settings and hooks.** They can run commands outside the sandbox later, so agents can read but not change them. Commit, branch, fetch and push work. `git config`, `git remote add` and branch tracking do not. Use `git push origin HEAD` instead of `git push -u`; with `-u`, the push works but tracking is not saved.
 - **Private signing keys.** Agents can ask for signatures, but cannot read a key. See [Signed commits](#signed-commits).
 - **SSH keys**, including through the SSH agent.
+- **The 1Password app**, including through the `op` command. `--keychain-only` has no sandbox, so it does not block this.
 - **Exported variables with key-like names**, such as `*TOKEN*`, `*KEY*`, `*SECRET*` and `*PASSWORD*`. A key with an unusual name can still get through. This also removes keys you export for Claude or Cursor, so log in to them instead.
 
 ## Signed commits

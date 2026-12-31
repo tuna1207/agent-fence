@@ -433,10 +433,15 @@ profile() {
       } end),
       environment: {
         case_insensitive_vars: true,
-        deny_vars: ["*TOKEN*", "*KEY*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "*_PAT", "*_DSN", "DATABASE_URL", "SSH_AUTH_SOCK"],
+        deny_vars: ["*TOKEN*", "*KEY*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "*_PAT", "*_DSN", "DATABASE_URL", "SSH_AUTH_SOCK", "OP_SESSION*"],
         set_vars: $set_vars
       },
-      unsafe_macos_seatbelt_rules: (
+      # One approved 1Password prompt opens every item, so agents never reach the app.
+      unsafe_macos_seatbelt_rules: ([
+          "(deny mach-lookup (global-name-regex #\"1[Pp]assword|2BUA8C4S2C\"))",
+          "(deny mach-lookup (xpc-service-name-regex #\"1[Pp]assword|2BUA8C4S2C\"))",
+          "(deny network-outbound (remote unix-socket (path-regex #\"1[Pp]assword|2BUA8C4S2C|/\\.config/op/\")))"
+        ] +
         ($locked_files | list | map("(deny file-write* (literal \(@json)))"))
         + ($locked_dirs | list | map("(deny file-write* (subpath \(@json)))"))
         + ($locked_parents | list | map("(deny file-write-unlink (literal \(@json)))")))

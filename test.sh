@@ -202,6 +202,7 @@ if [ -e "$t/config/agent-fence/secrets/myapi.json" ]; then echo "FAIL  failed ad
 for agent in pi codex claude cursor; do
   "$here/agent-fence" --with github:acme/app --with jira --block-env --limit-net --print-profile "$agent" > "$t/$agent.json"
   nono profile validate --strict "$t/$agent.json" > "$t/validate" 2>&1; check "$agent profile is valid" "$t/validate" 'Result: valid'
+  check "$agent profile blocks the 1Password app" "$t/$agent.json" 'deny mach-lookup .*1\[Pp\]assword'
 done
 jq -r '.network.custom_credentials | .github_api, .github_git | .upstream as $u | .endpoint_rules[] | "\(.method) \($u)\(.path)"' "$t/claude.json" > "$t/rules"
 cat > "$t/expected" <<'RULES'
