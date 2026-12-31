@@ -13,18 +13,20 @@ Keys stay in macOS Keychain. [nono](https://github.com/nolabs-ai/nono) runs the 
 
 ## Install
 
-In the project folder:
+You need `git` and `jq`. The sandbox also needs `nono`; `--keychain-only` works without it.
 
 ```bash
-mkdir -p ~/.local/bin                        # must be on your PATH
-install -m 755 agent-fence ~/.local/bin/
+brew install nono
+git clone https://github.com/tuna1207/agent-fence ~/.local/src/agent-fence
+~/.local/src/agent-fence/install.sh
 agent-fence setup
-brew install nono                            # for the sandbox; not needed with --keychain-only
 ```
 
-To update, run `git pull`, then the `install` line again.
+The script copies `agent-fence` to `~/.local/bin`, which must be on your PATH.
 
-Install a copy, not a link. An agent working on this project could edit a linked script, and your next run would start it outside the sandbox.
+To update, run `install.sh` again. It shows what changed and asks before it installs.
+
+**Never run an agent in `~/.local/src/agent-fence` or `~/.local/bin`.** The installed tool runs outside the sandbox, so an agent that can edit it or its source can escape. Always run `install.sh` from that clone, not from a copy you work on.
 
 `setup` asks for your LiteLLM address, then the key. When macOS later asks for access to it, click **Allow**, not **Always Allow**. Deny any request you did not expect.
 

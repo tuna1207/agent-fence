@@ -257,8 +257,29 @@ echo y | "$here/agent-fence" sign > "$t/sign.out" 2>&1; is "sign leaves pushed c
 git update-ref refs/remotes/origin/feature HEAD
 "$here/agent-fence" sign > "$t/sign.out" 2>&1 < /dev/null; check "sign reports when there is nothing to do" "$t/sign.out" 'no new commits'
 
+# install.sh, run from a clone in a throwaway home folder.
+h="$t/home"; clone="$h/.local/src/agent-fence"; bin="$h/.local/bin/agent-fence"
+g() { git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false "$@"; }
+g init -q -b main "$t/upstream"
+cp "$here/install.sh" "$t/upstream/"; echo 'version one' > "$t/upstream/agent-fence"
+g -C "$t/upstream" add . && g -C "$t/upstream" commit -qm one
+g clone -q "$t/upstream" "$clone"
+inst() { printf '%b' "$1" | HOME="$h" XDG_CONFIG_HOME="$h/.config" "$2/install.sh" > "$t/inst.log" 2>&1; echo "exit: $?" >> "$t/inst.log"; }
+inst '' "$t/upstream"; check "install.sh refuses another folder" "$t/inst.log" 'run this only from'
+inst '' "$clone"; check "install.sh installs" "$bin" 'version one'
+check "install.sh points to setup" "$t/inst.log" 'agent-fence setup'
+echo 'version two' > "$t/upstream/agent-fence"; g -C "$t/upstream" commit -qam two
+inst 'n\n' "$clone"; check "install.sh shows the changes" "$t/inst.log" '^\+version two'
+check "a declined update installs nothing" "$bin" 'version one'
+inst 'y\n' "$clone"; check "an accepted update is installed" "$bin" 'version two'
+echo edited > "$clone/agent-fence"
+inst '' "$clone"; check "install.sh refuses local edits" "$t/inst.log" 'has local changes'
+g -C "$clone" commit -qam local
+inst 'y\n' "$clone"; check "install.sh refuses local commits" "$t/inst.log" 'its own commits'
+check "a refused run keeps the installed copy" "$bin" 'version two'
+
 if command -v shellcheck >/dev/null; then
-  if shellcheck "$here/agent-fence" "$here/test.sh"; then echo "ok    shellcheck"; else echo "FAIL  shellcheck"; fails=$((fails + 1)); fi
+  if shellcheck "$here/agent-fence" "$here/install.sh" "$here/test.sh"; then echo "ok    shellcheck"; else echo "FAIL  shellcheck"; fails=$((fails + 1)); fi
 else echo "skip  shellcheck is not installed"; fi
 if [ "$fails" -gt 0 ]; then echo "$fails failed"; exit 1; fi
 echo "All passed"
