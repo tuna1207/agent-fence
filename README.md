@@ -2,7 +2,7 @@
 
 Run coding agents on macOS without giving them your LiteLLM key or other web API keys.
 
-Keys stay in macOS Keychain. [nono](https://github.com/nolabs-ai/nono) runs the agent in the macOS sandbox and gives it a temporary token. A local proxy outside the sandbox swaps each token for the real key.
+Keys stay in macOS Keychain, or in [1Password](#1password) if you choose. [nono](https://github.com/nolabs-ai/nono) runs the agent in the macOS sandbox and gives it a temporary token. A local proxy outside the sandbox swaps each token for the real key.
 
 | Agent | Uses LiteLLM | Notes |
 |---|---|---|
@@ -13,7 +13,7 @@ Keys stay in macOS Keychain. [nono](https://github.com/nolabs-ai/nono) runs the 
 
 ## Install
 
-You need `git` and `jq`. The sandbox also needs `nono`; `--keychain-only` works without it.
+You need `git` and `jq`. The sandbox also needs `nono`; `--no-sandbox` works without it.
 
 ```bash
 brew install nono
@@ -37,12 +37,29 @@ agent-fence pi                              # sandbox, all files in the project,
 agent-fence --block-env pi                  # also block .env, .env.* and .js.env
 agent-fence --limit-net claude              # also allow only approved sites
 agent-fence --site jira.example.com codex   # approve one more site
-agent-fence --keychain-only pi              # no sandbox; the agent gets the real key
+agent-fence --no-sandbox pi                 # no sandbox; the agent gets the real key
 ```
 
 Options go before the agent name. Everything after it goes to the agent.
 
 To make options permanent, use an alias: `alias pif='agent-fence --block-env --limit-net pi'`
+
+## 1Password
+
+To read a key from 1Password, give its `op://` address instead of typing the key. You need the [1Password CLI](https://developer.1password.com/docs/cli/get-started/) with the desktop app integration turned on.
+
+```bash
+agent-fence setup https://your-litellm-host op://VAULT/ITEM/FIELD
+agent-fence add jira --host yourcompany.atlassian.net op://VAULT/ITEM/FIELD
+```
+
+Saving an address removes that key from Keychain. The address is not a secret.
+
+1Password asks you to approve when the key is first used, and again after an hour. Deny any request you did not expect. A wrong address shows up only then, as a failed request.
+
+The tool reads the key in a separate terminal session, so your approval does not carry over to the agent.
+
+**With `--no-sandbox`, the agent can run `op`.** It gets a new prompt that you can deny. If you used `op` in that terminal in the last 10 minutes, it gets no prompt and can read everything, so open a new terminal first.
 
 ## Other keys
 
@@ -100,8 +117,8 @@ gh api repos/OWNER/REPO/pulls -f title="..." -f head=my-branch -f base=main -f b
 - **Git settings and hooks.** They can run commands outside the sandbox later, so agents can read but not change them. Commit, branch, fetch and push work. `git config`, `git remote add` and branch tracking do not. Use `git push origin HEAD` instead of `git push -u`; with `-u`, the push works but tracking is not saved.
 - **Private signing keys.** Agents can ask for signatures, but cannot read a key. See [Signed commits](#signed-commits).
 - **SSH keys**, including through the SSH agent.
-- **The 1Password app**, including through the `op` command. `--keychain-only` has no sandbox, so it does not block this.
-- **Your Bitwarden session.** `BW_SESSION` is removed. With `--keychain-only`, the agent gets it and can read your whole vault, so run `bw lock` first.
+- **The 1Password app**, including through the `op` command. `--no-sandbox` cannot block this.
+- **Your Bitwarden session.** `BW_SESSION` is removed. With `--no-sandbox`, the agent gets it and can read your whole vault, so run `bw lock` first.
 - **Exported variables with key-like names**, such as `*TOKEN*`, `*KEY*`, `*SECRET*` and `*PASSWORD*`. A key with an unusual name can still get through. This also removes keys you export for Claude or Cursor, so log in to them instead.
 
 ## Signed commits
@@ -184,7 +201,7 @@ The tool can hide only keys that are sent in web request headers. It does not su
 - By default the agent can read project `.env` files and reach any site. Turn on both options for untrusted work.
 - The agent can still use every key you turn on, including spending through LiteLLM. Use keys with small permissions, a budget and an expiry date.
 - The agent can read and change its own folder (such as `~/.pi`), including logins stored there. A change there also affects later runs outside the sandbox.
-- `--keychain-only` hides the key from files and shell history only. The agent can read it.
+- `--no-sandbox` (or `--keychain-only`) hides the key from files and shell history only. The agent can read it.
 - Cursor can ask Keychain for any saved key. macOS shows a prompt first.
 - The sandbox shares the macOS kernel. For code you do not trust, see [For untrusted code](#for-untrusted-code). Keep nono updated.
 

@@ -5,16 +5,25 @@ set -euo pipefail
 SERVICE='agent-fence'
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-fence"
 URL_FILE="$CONFIG_DIR/url"
+REF_FILE="$CONFIG_DIR/litellm.op"
+# Prints the value of an op:// address. $0 is op, $1 the address. script gives op a new terminal
+# session, so your 1Password approval does not carry over to this terminal or the agent.
+# shellcheck disable=SC2016
+OP_READ='out=$(OP_BIOMETRIC_UNLOCK_ENABLED=true /usr/bin/script -q /dev/null "$0" read --no-newline "$1" </dev/null) || { printf "%s\n" "$out" | sed "s/^^D//" | tr -d "\004\010" >&2; exit 1; }
+printf %s "$out" | sed "s/^^D//" | tr -d "\004\010\r\n"'
 
 usage() {
   cat <<'USAGE'
 Usage:
-  agent-fence setup [litellm-url]             save the URL, then ask for the key
+  agent-fence setup [litellm-url] [op://...]  save the URL, then ask for the key
   agent-fence add <name> [--host HOST] [--header NAME]
                                               save another web API key
   agent-fence signing gpg|key|off             choose how agents sign commits (default: gpg)
   agent-fence sign [base]                     review and sign the agent's new commits
   agent-fence [options] <agent> [args...]     run an agent
+
+Give setup or add an op://vault/item/field address to read the key from 1Password
+instead of saving it in Keychain.
 
 Agents:
   pi, codex        use LiteLLM; never see the real key
@@ -35,7 +44,7 @@ Options:
   --limit-net      allow only approved sites
   --site HOST      approve one more site (repeatable, turns on --limit-net)
   --sign MODE      gpg, key or off, for this run only
-  --keychain-only  no sandbox: give the agent the real key from Keychain
+  --no-sandbox     no sandbox: give the agent the real LiteLLM key (also --keychain-only)
   --print-profile  print the nono profile and exit
 USAGE
 }
@@ -48,22 +57,32 @@ valid_url() {
 }
 
 setup() {
-  [ $# -le 1 ] || die "usage: agent-fence setup [litellm-url]"
-  local url="${1:-}"
+  [ $# -le 2 ] || die "usage: agent-fence setup [litellm-url] [op://vault/item/field]"
+  local url="${1:-}" ref="${2:-}"
+  [ -z "$ref" ] || valid_ref "$ref"
   if [ $# -eq 0 ]; then read -r -p 'LiteLLM address: ' url || true; fi
   url="${url%/}"
   valid_url "$url" || die "use an https:// URL (http:// works only for localhost)"
   [[ "$url" == */v1 ]] || url="$url/v1"
   mkdir -p "$CONFIG_DIR"
   # Settings go last, so a failure cannot pair an old key with a new address.
-  rm -f "$URL_FILE"
-  save_key litellm
+  rm -f "$URL_FILE" "$REF_FILE"
+  if [ -n "$ref" ]; then
+    delete_key litellm
+    printf '%s\n' "$ref" > "$REF_FILE"
+  else
+    save_key litellm
+  fi
   printf '%s\n' "$url" > "$URL_FILE"
   echo "Next, in a project folder, run: agent-fence pi"
 }
 
+valid_ref() { [[ "$1" =~ ^op://[^/]+/[^/]+/.+$ ]] || die "use an address like op://vault/item/field"; }
+
+delete_key() { security delete-generic-password -s "$SERVICE" -a "$1" >/dev/null 2>&1 || true; }
+
 save_key() {
-  security delete-generic-password -s "$SERVICE" -a "$1" >/dev/null 2>&1 || true
+  delete_key "$1"
   # -T "" trusts no app, so macOS asks before anything reads the key.
   security add-generic-password -s "$SERVICE" -a "$1" -T "" -w
   echo "Saved. When macOS asks for access, click Allow, not Always Allow."
@@ -72,7 +91,7 @@ save_key() {
 valid_name() { [[ "$1" =~ ^[a-z][a-z0-9_]*$ ]]; }
 
 add() {
-  local name="${1:-}" host='' header=Authorization format='Bearer {}' mode=header read_only=false var
+  local name="${1:-}" host='' header=Authorization format='Bearer {}' mode=header read_only=false var ref=''
   valid_name "$name" || die "usage: agent-fence add <name> (lowercase letters, digits and _)"
   case "$name" in
     litellm) die "use 'agent-fence setup' for LiteLLM" ;;
@@ -81,6 +100,7 @@ add() {
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
+      op://*) valid_ref "$1"; ref=$1; shift; continue ;;
       --host) host="${2:-}" ;;
       --header) header="${2:-}"; format='{}' ;;
       *) die "unknown option for add: $1" ;;
@@ -101,8 +121,9 @@ add() {
   valid_url "$host" || die "use an https:// address (http:// works only for localhost)"
   mkdir -p "$CONFIG_DIR/secrets"
   rm -f "$CONFIG_DIR/secrets/$name.json"
-  save_key "$name"
-  jq -n --arg url "$host" --arg header "$header" --arg format "$format" --arg mode "$mode" \
+  if [ -n "$ref" ]; then delete_key "$name"; else save_key "$name"; fi
+  jq -n --arg op "$ref" \
+    --arg url "$host" --arg header "$header" --arg format "$format" --arg mode "$mode" \
     --arg var "$var" --argjson read_only "$read_only" '$ARGS.named' > "$CONFIG_DIR/secrets/$name.json"
 }
 
@@ -147,7 +168,7 @@ sign() {
   git rebase --force-rebase --rebase-merges --gpg-sign "$base"
 }
 
-block_env=false limit_net=false keychain_only=false print_profile=false github='' repo='' sign_mode=''
+block_env=false limit_net=false no_sandbox=false print_profile=false github='' repo='' sign_mode=''
 sites=() secrets=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -168,7 +189,7 @@ while [ $# -gt 0 ]; do
     --sign)
       case "${2:-}" in gpg|key|off) sign_mode=$2 ;; *) die "--sign needs gpg, key or off" ;; esac
       shift ;;
-    --keychain-only) keychain_only=true ;;
+    --no-sandbox|--keychain-only) no_sandbox=true ;;
     --print-profile) print_profile=true ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option: $1" ;;
@@ -194,7 +215,7 @@ case "$agent" in
     uses_litellm=true
     rw=("$HOME/.codex" "$HOME/.agents")
     flags=()
-    if ! $keychain_only; then
+    if ! $no_sandbox; then
       # nono is the sandbox: a second one inside it fails.
       flags=(--sandbox danger-full-access --ask-for-approval on-request)
       # The shared Codex daemon runs outside the sandbox.
@@ -230,13 +251,23 @@ if $uses_litellm; then
   valid_url "$url" || die "bad URL in $URL_FILE; run setup again"
 fi
 
-if $keychain_only; then
-  $uses_litellm || die "--keychain-only is for pi and codex; $agent does not use the LiteLLM key"
-  if $block_env || $limit_net || $print_profile; then die "--keychain-only has no sandbox, so it cannot block files or sites"; fi
-  if [ -n "$github" ] || [ ${#secrets[@]} -gt 0 ]; then die "--keychain-only works only with the LiteLLM key"; fi
-  [ -z "$sign_mode" ] || die "--keychain-only has no sandbox; git uses your own signing settings"
+ref=
+if $uses_litellm && [ -r "$REF_FILE" ]; then ref=$(cat "$REF_FILE"); valid_ref "$ref"; fi
+
+find_op() { op_bin=$(command -v op) || die "1Password CLI is missing; run: brew install 1password-cli"; }
+
+if $no_sandbox; then
+  $uses_litellm || die "--no-sandbox is for pi and codex; $agent does not use the LiteLLM key"
+  if $block_env || $limit_net || $print_profile; then die "--no-sandbox has no sandbox, so it cannot block files or sites"; fi
+  if [ -n "$github" ] || [ ${#secrets[@]} -gt 0 ]; then die "--no-sandbox works only with the LiteLLM key"; fi
+  [ -z "$sign_mode" ] || die "--no-sandbox has no sandbox; git uses your own signing settings"
   [ -z "${BW_SESSION:-}" ] || echo "agent-fence: the agent gets BW_SESSION and can read your Bitwarden vault (run 'bw lock' first)" >&2
-  LITELLM_API_KEY=$(security find-generic-password -s "$SERVICE" -a litellm -w) || die "could not read the key from Keychain"
+  if [ -n "$ref" ]; then
+    find_op
+    LITELLM_API_KEY=$(/bin/sh -c "$OP_READ" "$op_bin" "$ref") || die "could not read the key from 1Password"
+  else
+    LITELLM_API_KEY=$(security find-generic-password -s "$SERVICE" -a litellm -w) || die "could not read the key from Keychain"
+  fi
   export LITELLM_API_KEY LITELLM_BASE_URL="$url"
   exec "${cmd[@]}"
 fi
@@ -253,8 +284,18 @@ trap cleanup EXIT
 routes='{}' captures='{}' set_vars='{}'
 route() { routes=$(jq -n --argjson all "$routes" --arg name "$1" --argjson route "$2" '$all + {($name): $route}'); }
 
+# Where the proxy gets a saved key: Keychain, or 1Password when there is an op:// address.
+key_source() {
+  if [ -z "$2" ]; then key="keyring://$SERVICE/$1"; return; fi
+  find_op
+  key="cmd://op_$1"
+  captures=$(jq -n --argjson all "$captures" --arg name "op_$1" --arg read "$OP_READ" --arg op "$op_bin" --arg ref "$2" \
+    '$all + {($name): {command: ["/bin/sh", "-c", $read, $op, $ref], timeout_secs: 60, cache_ttl_secs: 3600}}')
+}
+
 if $uses_litellm; then
-  route litellm "$(jq -n --arg url "$url" --arg key "keyring://$SERVICE/litellm" \
+  key_source litellm "$ref"
+  route litellm "$(jq -n --arg url "$url" --arg key "$key" \
     '{upstream: $url, credential_key: $key, env_var: "LITELLM_API_KEY"}')"
 fi
 
@@ -263,7 +304,8 @@ for name in ${secrets[@]+"${secrets[@]}"}; do
   valid_name "$name" || die "bad secret name: $name"
   file="$CONFIG_DIR/secrets/$name.json"
   [ -r "$file" ] || die "no secret named $name; run 'agent-fence add $name' first"
-  route "$name" "$(jq --arg key "keyring://$SERVICE/$name" '
+  key_source "$name" "$(jq -r '.op // ""' "$file")"
+  route "$name" "$(jq --arg key "$key" '
     {upstream: .url, credential_key: $key, env_var: .var, inject_mode: .mode}
     + if .mode == "header" then {inject_header: .header, credential_format: .format} else {} end
     + if .read_only then {endpoint_rules: [{method: "GET", path: "/**"}]} else {} end' "$file")"
@@ -288,7 +330,7 @@ if [ -n "$github" ]; then
         {method: "POST", path: "\(.)/git-upload-pack"},
         {method: "POST", path: "\(.)/git-receive-pack"})]} end')"
   # shellcheck disable=SC2016
-  captures=$(jq -n --arg gh "$gh_bin" '{
+  captures=$(jq -n --argjson all "$captures" --arg gh "$gh_bin" '$all + {
     github_api: {command: [$gh, "auth", "token"]},
     github_git: {command: ["/bin/sh", "-c", "printf x-access-token:%s \"$(\"$0\" auth token)\"", $gh]}}')
 fi
