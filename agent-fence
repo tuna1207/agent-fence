@@ -9,7 +9,7 @@ REF_FILE="$CONFIG_DIR/litellm.op"
 # Prints the value of an op:// address. $0 is op, $1 the address. script gives op a new terminal
 # session, so your 1Password approval does not carry over to this terminal or the agent.
 # shellcheck disable=SC2016
-OP_READ='out=$(OP_BIOMETRIC_UNLOCK_ENABLED=true /usr/bin/script -q /dev/null "$0" read --no-newline "$1" </dev/null) || { printf "%s\n" "$out" >&2; exit 1; }
+OP_READ='out=$(OP_BIOMETRIC_UNLOCK_ENABLED=true /usr/bin/script -q /dev/null "$0" read --no-newline "$1" </dev/null) || { printf "%s\n" "$out" | sed "s/^^D//" | tr -d "\004\010" >&2; exit 1; }
 printf %s "$out" | sed "s/^^D//" | tr -d "\004\010\r\n"'
 
 usage() {
