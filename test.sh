@@ -106,7 +106,7 @@ git config user.signingKey test@example.com; git config user.email test@example.
 git config core.hooksPath .husky/_ && mkdir -p .husky/_
 git add a.txt && git -c commit.gpgSign=false commit -qm first
 export XDG_CONFIG_HOME="$t/config" PATH="$t/bin:$t/project/bin:$PATH" LITELLM_API_KEY=sk-exported GITHUB_TOKEN=gh-exported
-export AWS_SECRET_ACCESS_KEY=leak-1 OPENAI_API_KEY=leak-2 my_password=leak-3
+export AWS_SECRET_ACCESS_KEY=leak-1 OPENAI_API_KEY=leak-2 my_password=leak-3 BW_SESSION=leak-4
 fence() { local out=$1; shift; "$here/agent-fence" "$@" > "$t/$out" 2>&1 < /dev/null; echo "exit: $?" >> "$t/$out"; }
 
 TEST_KEY_litellm=sk-real-fake fence default pi hello & a=$!
@@ -163,6 +163,7 @@ never "GitHub: no merge, review, delete or GraphQL" '(merge|reviews|graphql|DELE
 if grep -qE '^(JIRA|SENTRY|MYAPI|NPM|GH_|GITHUB)' "$t/without"; then echo "FAIL  no secrets without --with"; fails=$((fails + 1)); else echo "ok    no secrets without --with, not even an exported GITHUB_TOKEN"; fi
 if grep -rq sk- "$t/config"; then echo "FAIL  saved settings hold no key"; fails=$((fails + 1)); else echo "ok    saved settings hold no key"; fi
 
+check "--keychain-only warns about BW_SESSION" "$t/keychain" 'can read your Bitwarden vault'
 fence bad1 --keychain-only --block-env pi; check "--keychain-only rejects --block-env" "$t/bad1" 'has no sandbox'
 fence bad2 setup http://llm.example.com; check "setup rejects plain http" "$t/bad2" 'use an https'
 # setup with no address asks for it. A separate folder keeps the test URL in place.
