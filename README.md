@@ -89,9 +89,20 @@ gh api repos/OWNER/REPO/pulls -f title="..." -f head=my-branch -f base=main -f b
 ## What agents cannot reach
 
 - **Git settings and hooks.** They can run commands outside the sandbox later, so agents can read but not change them. Commit, branch, fetch and push work. `git config`, `git remote add` and branch tracking do not. Use `git push origin HEAD` instead of `git push -u`; with `-u`, the push works but tracking is not saved.
-- **Signing keys.** Commits made by agents are not signed. Sign them again before you push to a repo that requires signatures.
+- **Signing keys.** Commits made by agents are not signed. See [Sign commits](#sign-commits).
 - **SSH keys**, including through the SSH agent.
 - **Exported variables with key-like names**, such as `*TOKEN*`, `*KEY*`, `*SECRET*` and `*PASSWORD*`. A key with an unusual name can still get through. This also removes keys you export for Claude or Cursor, so log in to them instead.
+
+## Sign commits
+
+Tell the agent to commit but not push. Then, in your own terminal:
+
+```bash
+agent-fence sign
+git push -u origin HEAD
+```
+
+`sign` lists the commits that you have not pushed, asks once, and signs them with your normal Git signing key. Review the changes first: your signature says that you approve them. Commits that are already pushed stay as they are, because signing changes commit IDs.
 
 ## Not supported
 

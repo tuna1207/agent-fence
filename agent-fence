@@ -12,6 +12,7 @@ Usage:
   agent-fence setup <litellm-url>             save the URL, then ask for the key
   agent-fence add <name> [--host HOST] [--header NAME]
                                               save another web API key
+  agent-fence sign [base]                     review and sign the agent's new commits
   agent-fence [options] <agent> [args...]     run an agent
 
 Agents:
@@ -100,6 +101,30 @@ add() {
     --arg var "$var" --argjson read_only "$read_only" '$ARGS.named' > "$CONFIG_DIR/secrets/$name.json"
 }
 
+# Agents make unsigned commits. The user signs them here, outside the sandbox, after a review.
+sign() {
+  [ $# -le 1 ] || die "usage: agent-fence sign [base]"
+  local base="${1:-}" branch answer
+  if [ -z "$base" ]; then
+    branch=$(git symbolic-ref --short HEAD) || die "switch to a branch first"
+    # Signing changes commit IDs, so leave pushed commits alone.
+    if git merge-base --is-ancestor "origin/$branch" HEAD 2>/dev/null; then
+      base="origin/$branch"
+    else
+      base=$(git rev-parse --abbrev-ref origin/HEAD 2>/dev/null) || die "name the base, for example: agent-fence sign origin/main"
+    fi
+  fi
+  # The merge base keeps newer changes from the base branch out.
+  base=$(git merge-base "$base" HEAD) || die "no common commit with the base"
+  [ -n "$(git rev-list "$base..HEAD")" ] || die "no new commits to sign"
+  git --no-pager log --stat --format='%n%h %an: %s' "$base..HEAD"
+  echo
+  echo "To see the full changes, run: git log -p $(git rev-parse --short "$base")..HEAD"
+  read -r -p "Sign these $(git rev-list --count "$base..HEAD") commits as you? [y/N] " answer || true
+  [[ "$answer" == [yY] ]] || die "nothing signed"
+  git rebase --force-rebase --rebase-merges --gpg-sign "$base"
+}
+
 block_env=false limit_net=false keychain_only=false print_profile=false github='' repo=''
 sites=() secrets=()
 while [ $# -gt 0 ]; do
@@ -128,7 +153,7 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || { usage >&2; exit 1; }
 agent=$1; shift
-case "$agent" in setup|add) "$agent" "$@"; exit ;; esac
+case "$agent" in setup|add|sign) "$agent" "$@"; exit ;; esac
 
 rw=() ro=("$HOME/.asdf" "$HOME/.asdfrc" "$HOME/.tool-versions") bypass=()
 uses_litellm=false

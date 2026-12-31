@@ -199,6 +199,23 @@ POST https://github.com/acme/app.git/git-receive-pack
 RULES
 if diff "$t/expected" "$t/rules"; then echo "ok    GitHub rules are exactly as expected"; else echo "FAIL  GitHub rules are exactly as expected"; fails=$((fails + 1)); fi
 
+# "sign" with a throwaway SSH key, so no GPG prompt opens.
+ssh-keygen -q -t ed25519 -N '' -f "$t/key"
+git init -q -b base "$t/sign"; cd "$t/sign" || exit 1
+git config gpg.format ssh; git config user.signingKey "$t/key"; git config commit.gpgSign false
+commit() { echo "$1" >> "$1.txt"; git add .; git commit -qm "$1"; }
+signed() { git log --reverse --format=%H | while read -r h; do git cat-file commit "$h" | grep -c 'BEGIN SSH SIGNATURE'; done | tr -d '\n'; }
+is() { if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: got $2, want $3"; fails=$((fails + 1)); fi; }
+commit one; git update-ref refs/remotes/origin/base HEAD; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/base
+git switch -qc feature; commit two; commit three
+echo n | "$here/agent-fence" sign > "$t/sign.out" 2>&1; is "sign does nothing without a yes" "$(signed)" 000
+echo y | "$here/agent-fence" sign > "$t/sign.out" 2>&1; is "sign signs only the new commits" "$(signed)" 011
+check "sign lists the commits" "$t/sign.out" 'three$'
+git update-ref refs/remotes/origin/feature HEAD; pushed=$(git rev-parse HEAD); commit four
+echo y | "$here/agent-fence" sign > "$t/sign.out" 2>&1; is "sign leaves pushed commits alone" "$(signed) $(git rev-parse HEAD~1)" "0111 $pushed"
+git update-ref refs/remotes/origin/feature HEAD
+"$here/agent-fence" sign > "$t/sign.out" 2>&1 < /dev/null; check "sign reports when there is nothing to do" "$t/sign.out" 'no new commits'
+
 if command -v shellcheck >/dev/null; then
   if shellcheck "$here/agent-fence" "$here/test.sh"; then echo "ok    shellcheck"; else echo "FAIL  shellcheck"; fails=$((fails + 1)); fi
 else echo "skip  shellcheck is not installed"; fi
