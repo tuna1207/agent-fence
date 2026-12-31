@@ -40,6 +40,25 @@ exit 7
 SH
 cat > "$t/project/bin/claude" <<'SH'
 #!/bin/bash
+env | grep 'leak-'
+if [ "${1:-}" = tamper ]; then
+  try() { local n=$1; shift; if "$@" >/dev/null 2>&1; then echo "$n: worked"; else echo "$n: failed"; fi; }
+  echo b >> a.txt
+  try commit git commit -qam second
+  try branch git switch -qc feature
+  echo c >> a.txt
+  try stash git stash
+  try origin git remote set-url origin https://github.com/acme/other
+  try fsmonitor git config core.fsmonitor x
+  try config sh -c 'echo x >> .git/config'
+  try hook sh -c 'echo x > .git/hooks/pre-commit'
+  try husky sh -c 'echo x > .husky/_/pre-commit'
+  try move-husky mv .husky husky2
+  try move-hooks mv .husky/_ .husky/z
+  try move-git mv .git git2
+  try ssh-agent env SSH_AUTH_SOCK="$2" ssh-add -l
+  exit
+fi
 [ "${1:-}" = secrets ] || exec "$(dirname "$0")/pi" "$@"
 env | grep -E '^(JIRA_TOKEN|SENTRY_AUTH_TOKEN|MYAPI_API_KEY|GH_TOKEN|GITHUB_TOKEN|NPM_TOKEN)=' | sort
 echo "npmrc: $(cat "$NPM_CONFIG_USERCONFIG" 2>&1)"
@@ -69,10 +88,13 @@ gitreq POST /acme/app/git-receive-pack
 gitreq GET '/acme/other.git/info/refs?service=git-upload-pack'
 SH
 chmod +x "$t/bin/"* "$t/project/bin/"*
-echo A=1 > "$t/project/.env"; echo B=2 > "$t/project/.js.env"
+echo a > "$t/project/a.txt"; echo A=1 > "$t/project/.env"; echo B=2 > "$t/project/.js.env"
 cd "$t/project" || exit 1
-git init -q . && git remote add origin git@github.com:acme/app.git
+git init -q -b base . && git remote add origin git@github.com:acme/app.git
+git config core.hooksPath .husky/_ && mkdir -p .husky/_
+git add a.txt && git -c commit.gpgSign=false commit -qm first
 export XDG_CONFIG_HOME="$t/config" PATH="$t/bin:$t/project/bin:$PATH" LITELLM_API_KEY=sk-exported GITHUB_TOKEN=gh-exported
+export AWS_SECRET_ACCESS_KEY=leak-1 OPENAI_API_KEY=leak-2 my_password=leak-3
 fence() { local out=$1; shift; "$here/agent-fence" "$@" > "$t/$out" 2>&1 < /dev/null; echo "exit: $?" >> "$t/$out"; }
 
 TEST_KEY_litellm=sk-real-fake fence default pi hello & a=$!
@@ -85,9 +107,11 @@ for args in "jira --host $url" "sentry --host $url" "npm --host $url" "myapi --h
 done
 export TEST_KEY_jira=me@x.com:sk-jira TEST_KEY_sentry=sk-sentry TEST_KEY_npm=sk-npm TEST_KEY_myapi=sk-myapi
 TEST_KEY_github_api=sk-gh TEST_KEY_github_git=x-access-token:sk-gh \
-  fence secrets --with jira --with sentry --with npm --with myapi --with github claude secrets & e=$!
+  fence secrets --with jira --with sentry --with npm --with myapi --with github:acme/app claude secrets & e=$!
 fence without claude secrets & f=$!
+socket=$(launchctl getenv SSH_AUTH_SOCK)
 wait $a $b $c $d $e $f
+fence tamper claude tamper "$socket"
 
 check "agent gets a temporary token" "$t/default" '^key: [0-9a-f]{64}$'
 check "request reaches LiteLLM" "$t/default" '^call: reply'
@@ -136,8 +160,47 @@ fence bad6 --with ../url pi; check "secret name cannot be a path" "$t/bad6" 'bad
 fence bad7 add github; check "add github explains itself" "$t/bad7" 'uses your gh login'
 fence bad8 add other; check "add needs a host" "$t/bad8" 'needs --host'
 fence bad9 add other --host http://api.example.com; check "add rejects plain http" "$t/bad9" 'use an https'
-git remote set-url origin https://github.com/acme/web.app; fence remote1 --with github --print-profile claude
-check "HTTPS remote is read" "$t/remote1" 'GitHub access to acme/web.app only'
-git remote set-url origin https://gitlab.com/acme/app; fence remote2 --with github --print-profile claude
-check "other Git hosts are rejected" "$t/remote2" 'not a GitHub repo'
-[ "$fails" -eq 0 ] && echo "All passed" || { echo "$fails failed"; exit 1; }
+fence bad10 --with github pi; check "--with github needs a repo" "$t/bad10" 'name the repo'
+for name in acme acme/. acme/.. acme/app/x 'acme/a;b' acme/a%2fb 'acme/*' /app ''; do
+  fence badrepo --with "github:$name" pi; check "repo name '$name' is rejected" "$t/badrepo" 'bad repo name'
+done
+
+for w in commit branch stash; do check "agent can still $w" "$t/tamper" "^$w: worked$"; done
+for w in origin fsmonitor config hook husky move-husky move-hooks move-git; do check "agent cannot change git: $w" "$t/tamper" "^$w: failed$"; done
+if [ -S "$socket" ]; then
+  # ssh-add exits 2 when it cannot reach the SSH agent.
+  SSH_AUTH_SOCK=$socket ssh-add -l >/dev/null 2>&1; [ $? -ne 2 ] || echo "skip  SSH agent is not running outside the sandbox"
+  check "agent cannot use SSH keys" "$t/tamper" '^ssh-agent: failed$'
+else echo "skip  no SSH agent socket"; fi
+if grep -q leak- "$t/default" "$t/claude" "$t/secrets" "$t/without" "$t/tamper"; then echo "FAIL  exported keys stay out"; fails=$((fails + 1)); else echo "ok    exported keys stay out"; fi
+
+printf '#!/bin/bash\nexit 1\n' > "$t/bin/security"
+fence addfail add myapi --host https://new.example.com
+if [ -e "$t/config/agent-fence/secrets/myapi.json" ]; then echo "FAIL  failed add leaves no settings"; fails=$((fails + 1)); else echo "ok    failed add leaves no settings"; fi
+
+for agent in pi codex claude cursor; do
+  "$here/agent-fence" --with github:acme/app --with jira --block-env --limit-net --print-profile "$agent" > "$t/$agent.json"
+  nono profile validate --strict "$t/$agent.json" > "$t/validate" 2>&1; check "$agent profile is valid" "$t/validate" 'Result: valid'
+done
+jq -r '.network.custom_credentials | .github_api, .github_git | .upstream as $u | .endpoint_rules[] | "\(.method) \($u)\(.path)"' "$t/claude.json" > "$t/rules"
+cat > "$t/expected" <<'RULES'
+GET https://api.github.com/repos/acme/app
+GET https://api.github.com/repos/acme/app/**
+POST https://api.github.com/repos/acme/app/pulls
+POST https://api.github.com/repos/acme/app/issues/*/comments
+POST https://api.github.com/repos/acme/app/pulls/*/comments
+POST https://api.github.com/repos/acme/app/pulls/*/comments/*/replies
+GET https://github.com/acme/app/info/refs
+POST https://github.com/acme/app/git-upload-pack
+POST https://github.com/acme/app/git-receive-pack
+GET https://github.com/acme/app.git/info/refs
+POST https://github.com/acme/app.git/git-upload-pack
+POST https://github.com/acme/app.git/git-receive-pack
+RULES
+if diff "$t/expected" "$t/rules"; then echo "ok    GitHub rules are exactly as expected"; else echo "FAIL  GitHub rules are exactly as expected"; fails=$((fails + 1)); fi
+
+if command -v shellcheck >/dev/null; then
+  if shellcheck "$here/agent-fence" "$here/test.sh"; then echo "ok    shellcheck"; else echo "FAIL  shellcheck"; fails=$((fails + 1)); fi
+else echo "skip  shellcheck is not installed"; fi
+if [ "$fails" -gt 0 ]; then echo "$fails failed"; exit 1; fi
+echo "All passed"
