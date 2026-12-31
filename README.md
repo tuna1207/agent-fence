@@ -124,6 +124,38 @@ git push -u origin HEAD
 
 `sign` lists the commits that you have not pushed, asks once, and signs them with your normal Git signing key. Commits that are already pushed stay as they are, because signing changes commit IDs.
 
+## For untrusted code
+
+`agent-fence` shares your macOS kernel, so do not use it for code you do not trust. Use [Docker Sandboxes](https://docs.docker.com/sandboxes-cli/) (`sbx`) instead. It runs the agent in a virtual machine.
+
+Set it up once. Use version 0.55.0 or later.
+
+```bash
+brew trust --cask docker/tap/sbx
+brew install --cask docker/tap/sbx
+sbx login
+sbx policy init deny-all                               # sites need your approval
+sbx settings set ssh.agentForwardingEnabled false      # on by default
+sbx daemon restart
+```
+
+For each project:
+
+```bash
+git clone https://github.com/OWNER/REPO untrusted && cd untrusted
+sbx run --clone --skills off --name untrusted claude   # log in with /login
+
+# in another terminal, before you exit the agent
+git fetch sandbox-untrusted
+git log -p HEAD..sandbox-untrusted/BRANCH              # review before you merge or run anything
+
+sbx rm untrusted                                       # deletes work you did not fetch
+```
+
+- **Start from a new clone.** `--clone` stops the agent changing your folder, but it can still read everything there, including `.env`.
+- **Blocked sites wait for your approval.** Run `sbx policy approval ls` to see them. The model's own sites already work.
+- **Give it model access only.** Do not add GitHub, Jira, npm or signing keys. `sbx secret ls` shows what is saved.
+
 ## Not supported
 
 The tool can hide only keys that are sent in web request headers. It does not support:
@@ -143,7 +175,7 @@ The tool can hide only keys that are sent in web request headers. It does not su
 - The agent can read and change its own folder (such as `~/.pi`), including logins stored there. A change there also affects later runs outside the sandbox.
 - `--keychain-only` hides the key from files and shell history only. The agent can read it.
 - Cursor can ask Keychain for any saved key. macOS shows a prompt first.
-- The sandbox shares the macOS kernel. Use a virtual machine for code you do not trust. Keep nono updated.
+- The sandbox shares the macOS kernel. For code you do not trust, see [For untrusted code](#for-untrusted-code). Keep nono updated.
 
 ## Test
 
