@@ -165,6 +165,15 @@ if grep -rq sk- "$t/config"; then echo "FAIL  saved settings hold no key"; fails
 
 fence bad1 --keychain-only --block-env pi; check "--keychain-only rejects --block-env" "$t/bad1" 'has no sandbox'
 fence bad2 setup http://llm.example.com; check "setup rejects plain http" "$t/bad2" 'use an https'
+# setup with no address asks for it. A separate folder keeps the test URL in place.
+ask() { printf '%b' "$1" | XDG_CONFIG_HOME="$t/$2" "$here/agent-fence" setup > "$t/$2.log" 2>&1; echo "exit: $?" >> "$t/$2.log"; }
+ask 'https://llm.example.com/\n' asked
+check "setup asks for the address" "$t/asked/agent-fence/url" '^https://llm\.example\.com/v1$'
+check "setup shows the next command" "$t/asked.log" 'agent-fence pi'
+for bad in '\n' '' 'http://llm.example.com\n'; do
+  ask "$bad" refused; check "setup rejects a typed '$bad'" "$t/refused.log" 'use an https'
+done
+if [ -e "$t/refused/agent-fence/url" ]; then echo "FAIL  a rejected address saves nothing"; fails=$((fails + 1)); else echo "ok    a rejected address saves nothing"; fi
 fence bad3 nope; check "unknown agent is rejected" "$t/bad3" 'unknown agent'
 fence bad4 --keychain-only --with jira pi; check "--keychain-only rejects --with" "$t/bad4" 'only with the LiteLLM key'
 fence bad5 --with nope pi; check "unknown secret is rejected" "$t/bad5" "run 'agent-fence add nope'"

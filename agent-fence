@@ -9,7 +9,7 @@ URL_FILE="$CONFIG_DIR/url"
 usage() {
   cat <<'USAGE'
 Usage:
-  agent-fence setup <litellm-url>             save the URL, then ask for the key
+  agent-fence setup [litellm-url]             save the URL, then ask for the key
   agent-fence add <name> [--host HOST] [--header NAME]
                                               save another web API key
   agent-fence signing gpg|key|off             choose how agents sign commits (default: gpg)
@@ -48,8 +48,10 @@ valid_url() {
 }
 
 setup() {
-  [ $# -eq 1 ] || die "usage: agent-fence setup <litellm-url>"
-  local url="${1%/}"
+  [ $# -le 1 ] || die "usage: agent-fence setup [litellm-url]"
+  local url="${1:-}"
+  if [ $# -eq 0 ]; then read -r -p 'LiteLLM address: ' url || true; fi
+  url="${url%/}"
   valid_url "$url" || die "use an https:// URL (http:// works only for localhost)"
   [[ "$url" == */v1 ]] || url="$url/v1"
   mkdir -p "$CONFIG_DIR"
@@ -57,6 +59,7 @@ setup() {
   rm -f "$URL_FILE"
   save_key litellm
   printf '%s\n' "$url" > "$URL_FILE"
+  echo "Next, in a project folder, run: agent-fence pi"
 }
 
 save_key() {
@@ -72,7 +75,7 @@ add() {
   local name="${1:-}" host='' header=Authorization format='Bearer {}' mode=header read_only=false var
   valid_name "$name" || die "usage: agent-fence add <name> (lowercase letters, digits and _)"
   case "$name" in
-    litellm) die "use 'agent-fence setup <litellm-url>' for LiteLLM" ;;
+    litellm) die "use 'agent-fence setup' for LiteLLM" ;;
     github) die "GitHub uses your gh login; run 'agent-fence --with github:OWNER/REPO <agent>'" ;;
   esac
   shift
@@ -222,7 +225,7 @@ esac
 
 url=
 if $uses_litellm; then
-  [ -r "$URL_FILE" ] || die "run 'agent-fence setup <litellm-url>' first"
+  [ -r "$URL_FILE" ] || die "run 'agent-fence setup' first"
   url=$(cat "$URL_FILE")
   valid_url "$url" || die "bad URL in $URL_FILE; run setup again"
 fi
