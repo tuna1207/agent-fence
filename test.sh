@@ -26,10 +26,18 @@ echo "$url/v1" > "$t/config/agent-fence/url"
 # GitHub addresses point at the fake server.
 cat > "$t/bin/nono" <<SH
 #!/bin/bash
-for a in "\$@"; do case "\$a" in */profile.json) sed -i '' -E -e 's#(keyring://agent-fence/|cmd://)([a-z_]+)#env://TEST_KEY_\2#' -e 's#https://(api\.)?github\.com"#$url"#' "\$a" ;; esac; done
+for a in "\$@"; do case "\$a" in */profile.json) sed -i '' -E -e 's#(keyring://agent-fence/|cmd://)(litellm|jira|sentry|npm|myapi|github_[a-z]+)#env://TEST_KEY_\2#' -e 's#https://(api\.)?github\.com"#$url"#' "\$a" ;; esac; done
 exec "$(command -v nono)" "\$@"
 SH
 printf '#!/bin/bash\necho sk-real-fake\n' > "$t/bin/security"
+# A fake 1Password CLI, so the tests never open yours.
+cat > "$t/bin/op" <<'SH'
+#!/bin/bash
+[ "$1 $2 $3" = "read --no-newline op://v/item/key" ] || { echo "no such item"; exit 1; }
+[ -t 1 ] || { echo "not in its own terminal session"; exit 1; }
+printf sk-from-op
+SH
+chmod +x "$t/bin/op"
 cat > "$t/project/bin/pi" <<'SH'
 #!/bin/bash
 echo "args: $*"
@@ -278,6 +286,20 @@ inst '' "$clone"; check "install.sh refuses local edits" "$t/inst.log" 'has loca
 g -C "$clone" commit -qam local
 inst 'y\n' "$clone"; check "install.sh refuses local commits" "$t/inst.log" 'its own commits'
 check "a refused run keeps the installed copy" "$bin" 'version two'
+
+# 1Password: the settings hold an address, and the key is read when needed.
+op() { XDG_CONFIG_HOME="$t/opcfg" fence "$@"; }
+op op-setup setup "$url" op://v/item/key
+check "setup saves a 1Password address" "$t/opcfg/agent-fence/litellm.op" '^op://v/item/key$'
+op op-bad setup "$url" op://v; check "setup rejects a short 1Password address" "$t/op-bad" 'op://vault/item/field'
+op op-add add other --host "$url" op://v/item/key
+check "add saves a 1Password address" "$t/opcfg/agent-fence/secrets/other.json" '"op": "op://v/item/key"'
+op op-run --with other pi; check "sandboxed agent works with a 1Password key" "$t/op-run" '^call: reply'
+check "sandboxed agent gets only a temporary token" "$t/op-run" '^key: [0-9a-f]{64}$'
+check "LiteLLM gets the key from 1Password" "$t/server.log" '^GET /v1/models Bearer sk-from-op '
+op op-plain --no-sandbox pi; check "--no-sandbox reads the key from 1Password" "$t/op-plain" '^key: sk-from-op$'
+echo op://v/item/none > "$t/opcfg/agent-fence/litellm.op"
+op op-fail --no-sandbox pi; check "a failed 1Password read stops the run" "$t/op-fail" 'could not read the key from 1Password'
 
 if command -v shellcheck >/dev/null; then
   if shellcheck "$here/agent-fence" "$here/install.sh" "$here/test.sh"; then echo "ok    shellcheck"; else echo "FAIL  shellcheck"; fails=$((fails + 1)); fi
