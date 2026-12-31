@@ -104,6 +104,13 @@ git push -u origin HEAD
 
 `sign` lists the commits that you have not pushed, asks once, and signs them with your normal Git signing key. Review the changes first: your signature says that you approve them. Commits that are already pushed stay as they are, because signing changes commit IDs.
 
+**Why agents do not sign commits themselves.** Signing with your GPG key would need access to your GPG agent. That brings these problems:
+
+- A hijacked agent could sign anything as you, and GitHub would show it as **Verified**.
+- While GPG remembers your passphrase, you may see no prompt.
+- If your key can also decrypt, the agent may be able to decrypt your files.
+- "Verified" would no longer mean that you reviewed the commit.
+
 ## Not supported
 
 The tool can hide only keys that are sent in web request headers. It does not support:
