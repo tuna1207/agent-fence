@@ -2,7 +2,7 @@
 # Run a coding agent without giving it your real API keys.
 set -euo pipefail
 
-SERVICE=agent-fence
+SERVICE='agent-fence'
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-fence"
 URL_FILE="$CONFIG_DIR/url"
 
@@ -12,6 +12,8 @@ Usage:
   agent-fence setup <litellm-url>             save the URL, then ask for the key
   agent-fence add <name> [--host HOST] [--header NAME]
                                               save another web API key
+  agent-fence signing gpg|key|off             choose how agents sign commits (default: gpg)
+  agent-fence sign [base]                     review and sign the agent's new commits
   agent-fence [options] <agent> [args...]     run an agent
 
 Agents:
@@ -26,11 +28,13 @@ Secrets for "add":
 
 Options:
   --with NAME      let the agent use a saved key (repeatable)
-  --with github    use your gh login, for the current repo only
+  --with github:OWNER/REPO
+                   use your gh login, for that repo only
   --github-full    use your gh login for everything it can reach
   --block-env      block .env, .env.* and .js.env files in the project
   --limit-net      allow only approved sites
   --site HOST      approve one more site (repeatable, turns on --limit-net)
+  --sign MODE      gpg, key or off, for this run only
   --keychain-only  no sandbox: give the agent the real key from Keychain
   --print-profile  print the nono profile and exit
 USAGE
@@ -49,8 +53,10 @@ setup() {
   valid_url "$url" || die "use an https:// URL (http:// works only for localhost)"
   [[ "$url" == */v1 ]] || url="$url/v1"
   mkdir -p "$CONFIG_DIR"
-  printf '%s\n' "$url" > "$URL_FILE"
+  # Settings go last, so a failure cannot pair an old key with a new address.
+  rm -f "$URL_FILE"
   save_key litellm
+  printf '%s\n' "$url" > "$URL_FILE"
 }
 
 save_key() {
@@ -67,7 +73,7 @@ add() {
   valid_name "$name" || die "usage: agent-fence add <name> (lowercase letters, digits and _)"
   case "$name" in
     litellm) die "use 'agent-fence setup <litellm-url>' for LiteLLM" ;;
-    github) die "GitHub uses your gh login; run 'agent-fence --with github <agent>'" ;;
+    github) die "GitHub uses your gh login; run 'agent-fence --with github:OWNER/REPO <agent>'" ;;
   esac
   shift
   while [ $# -gt 0 ]; do
@@ -91,12 +97,54 @@ add() {
   host="${host%/}"
   valid_url "$host" || die "use an https:// address (http:// works only for localhost)"
   mkdir -p "$CONFIG_DIR/secrets"
+  rm -f "$CONFIG_DIR/secrets/$name.json"
+  save_key "$name"
   jq -n --arg url "$host" --arg header "$header" --arg format "$format" --arg mode "$mode" \
     --arg var "$var" --argjson read_only "$read_only" '$ARGS.named' > "$CONFIG_DIR/secrets/$name.json"
-  save_key "$name"
 }
 
-block_env=false limit_net=false keychain_only=false print_profile=false github=
+signing() {
+  local file="$CONFIG_DIR/signing_key"
+  case "${1:-}" in
+    gpg|off) ;;
+    key)
+      mkdir -p "$CONFIG_DIR"
+      # No passphrase: agents cannot read the file, only ask a private SSH agent to sign.
+      [ -f "$file" ] || ssh-keygen -q -t ed25519 -N '' -C agent-fence -f "$file"
+      echo "Add this key at https://github.com/settings/keys as a Signing Key, not an Authentication Key:"
+      cat "$file.pub" ;;
+    *) die "usage: agent-fence signing gpg|key|off" ;;
+  esac
+  mkdir -p "$CONFIG_DIR"
+  printf '%s\n' "$1" > "$CONFIG_DIR/signing"
+  echo "Agents now use: $1"
+}
+
+# The user reviews and signs commits here, outside the sandbox.
+sign() {
+  [ $# -le 1 ] || die "usage: agent-fence sign [base]"
+  local base="${1:-}" branch answer
+  if [ -z "$base" ]; then
+    branch=$(git symbolic-ref --short HEAD) || die "switch to a branch first"
+    # Signing changes commit IDs, so leave pushed commits alone.
+    if git merge-base --is-ancestor "origin/$branch" HEAD 2>/dev/null; then
+      base="origin/$branch"
+    else
+      base=$(git rev-parse --abbrev-ref origin/HEAD 2>/dev/null) || die "name the base, for example: agent-fence sign origin/main"
+    fi
+  fi
+  # The merge base keeps newer changes from the base branch out.
+  base=$(git merge-base "$base" HEAD) || die "no common commit with the base"
+  [ -n "$(git rev-list "$base..HEAD")" ] || die "no new commits to sign"
+  git --no-pager log --stat --format='%n%h %an: %s' "$base..HEAD"
+  echo
+  echo "To see the full changes, run: git log -p $(git rev-parse --short "$base")..HEAD"
+  read -r -p "Sign these $(git rev-list --count "$base..HEAD") commits as you? [y/N] " answer || true
+  [[ "$answer" == [yY] ]] || die "nothing signed"
+  git rebase --force-rebase --rebase-merges --gpg-sign "$base"
+}
+
+block_env=false limit_net=false keychain_only=false print_profile=false github='' repo='' sign_mode=''
 sites=() secrets=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -105,9 +153,18 @@ while [ $# -gt 0 ]; do
     --site) [ -n "${2:-}" ] || die "--site needs a host"; sites+=("$2"); limit_net=true; shift ;;
     --with)
       [ -n "${2:-}" ] || die "--with needs a name"
-      if [ "$2" = github ]; then github="${github:-repo}"; else secrets+=("$2"); fi
+      case "$2" in
+        github:*) github="${github:-repo}"; repo="${2#github:}"
+          [[ "$repo" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ && "${repo#*/}" != . && "${repo#*/}" != .. ]] ||
+            die "bad repo name: $repo (use --with github:OWNER/REPO)" ;;
+        github) die "name the repo: --with github:OWNER/REPO" ;;
+        *) secrets+=("$2") ;;
+      esac
       shift ;;
     --github-full) github=full ;;
+    --sign)
+      case "${2:-}" in gpg|key|off) sign_mode=$2 ;; *) die "--sign needs gpg, key or off" ;; esac
+      shift ;;
     --keychain-only) keychain_only=true ;;
     --print-profile) print_profile=true ;;
     -h|--help) usage; exit 0 ;;
@@ -118,7 +175,7 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || { usage >&2; exit 1; }
 agent=$1; shift
-case "$agent" in setup|add) "$agent" "$@"; exit ;; esac
+case "$agent" in setup|add|sign|signing) "$agent" "$@"; exit ;; esac
 
 rw=() ro=("$HOME/.asdf" "$HOME/.asdfrc" "$HOME/.tool-versions") bypass=()
 uses_litellm=false
@@ -172,18 +229,25 @@ fi
 
 if $keychain_only; then
   $uses_litellm || die "--keychain-only is for pi and codex; $agent does not use the LiteLLM key"
-  ! $block_env && ! $limit_net && ! $print_profile || die "--keychain-only has no sandbox, so it cannot block files or sites"
-  [ -z "$github" ] && [ ${#secrets[@]} -eq 0 ] || die "--keychain-only works only with the LiteLLM key"
+  if $block_env || $limit_net || $print_profile; then die "--keychain-only has no sandbox, so it cannot block files or sites"; fi
+  if [ -n "$github" ] || [ ${#secrets[@]} -gt 0 ]; then die "--keychain-only works only with the LiteLLM key"; fi
+  [ -z "$sign_mode" ] || die "--keychain-only has no sandbox; git uses your own signing settings"
   LITELLM_API_KEY=$(security find-generic-password -s "$SERVICE" -a litellm -w) || die "could not read the key from Keychain"
   export LITELLM_API_KEY LITELLM_BASE_URL="$url"
   exec "${cmd[@]}"
 fi
 
+tmp=$(cd "$(mktemp -d)" && pwd -P)
+ssh_agent_pid=
+cleanup() {
+  [ -z "$ssh_agent_pid" ] || kill "$ssh_agent_pid" 2>/dev/null || true
+  find "$tmp" -delete
+}
+trap cleanup EXIT
+
 # nono routes: requests to each address get the real key outside the sandbox.
 routes='{}' captures='{}' set_vars='{}'
 route() { routes=$(jq -n --argjson all "$routes" --arg name "$1" --argjson route "$2" '$all + {($name): $route}'); }
-# Exported keys would reach the agent, or override the temporary tokens.
-unset_vars=(LITELLM_API_KEY LITELLM_BASE_URL GH_TOKEN GITHUB_TOKEN)
 
 if $uses_litellm; then
   route litellm "$(jq -n --arg url "$url" --arg key "keyring://$SERVICE/litellm" \
@@ -199,7 +263,6 @@ for name in ${secrets[@]+"${secrets[@]}"}; do
     {upstream: .url, credential_key: $key, env_var: .var, inject_mode: .mode}
     + if .mode == "header" then {inject_header: .header, credential_format: .format} else {} end
     + if .read_only then {endpoint_rules: [{method: "GET", path: "/**"}]} else {} end' "$file")"
-  unset_vars+=("$(jq -r .var "$file")")
   host=$(jq -r '.url | sub("^https?://"; "")' "$file")
   sites+=("${host%%[:/]*}")
   if [ "$name" = npm ]; then npm_host=$host; fi
@@ -207,18 +270,7 @@ done
 
 if [ -n "$github" ]; then
   gh_bin=$(command -v gh) || die "gh is missing; run: brew install gh"
-  repo=
-  if [ "$github" = repo ]; then
-    remote=$(git remote get-url origin 2>/dev/null) || die "--with github needs a repo with an origin remote"
-    remote="${remote%/}"; remote="${remote%.git}"
-    [[ "$remote" =~ ^(git@github\.com:|ssh://git@github\.com/|https://([^/@]+@)?github\.com/)([A-Za-z0-9_-]+/[A-Za-z0-9_.-]+)$ ]] ||
-      die "origin is not a GitHub repo"
-    repo="${BASH_REMATCH[3]}"
-    # The agent can edit origin, so show which repo it gets.
-    echo "agent-fence: GitHub access to $repo only" >&2
-  else
-    echo "agent-fence: GitHub access to everything your gh login can reach" >&2
-  fi
+  if [ "$github" = full ]; then repo=; fi
   # A request that matches no rule is sent without the real login.
   route github_api "$(jq -n --arg repo "$repo" '
     {upstream: "https://api.github.com", credential_key: "cmd://github_api", env_var: "GH_TOKEN", phantom_format: "ghp_{}"}
@@ -237,67 +289,66 @@ if [ -n "$github" ]; then
     github_git: {command: ["/bin/sh", "-c", "printf x-access-token:%s \"$(\"$0\" auth token)\"", $gh]}}')
 fi
 
-deny=()
-if $block_env; then deny=("**/.env" "**/.env.*" "**/.js.env"); fi
-if $limit_net; then
-  sites+=(github.com api.github.com "*.githubusercontent.com" registry.npmjs.org registry.yarnpkg.com)
-else
-  sites=()
-fi
+set_var() { set_vars=$(jq -n --argjson all "$set_vars" --arg name "$1" --arg value "$2" '$all + {($name): $value}'); }
+n=0
+git_config() { set_var "GIT_CONFIG_KEY_$n" "$1"; set_var "GIT_CONFIG_VALUE_$n" "$2"; n=$((n + 1)); set_var GIT_CONFIG_COUNT "$n"; }
 
-lines() { [ $# -eq 0 ] || printf '%s\n' "$@"; }
-# Prints the existing paths of one kind: -d for folders, -f for files.
-existing() { local kind=$1 p; shift; for p in "$@"; do if [ "$kind" "$p" ]; then echo "$p"; fi; done; }
-
-profile() {
-  jq -n \
-    --argjson routes "$routes" --argjson captures "$captures" --argjson set_vars "$set_vars" \
-    --arg allow "$(existing -d "${rw[@]}")" --arg allow_file "$(existing -f "${rw[@]}")" \
-    --arg read "$(existing -d "${ro[@]}")" --arg read_file "$(existing -f "${ro[@]}")" \
-    --arg bypass "$(lines ${bypass[@]+"${bypass[@]}"})" \
-    --arg deny "$(lines ${deny[@]+"${deny[@]}"})" \
-    --arg sites "$(lines ${sites[@]+"${sites[@]}"})" '
-    def list: split("\n") | map(select(. != ""));
-    {
-      extends: "default",
-      meta: {name: "agent-fence"},
-      groups: {include: ["node_runtime", "python_runtime", "git_config", "user_caches_macos"]},
-      workdir: {access: "readwrite"},
-      filesystem: {
-        allow: ($allow | list), allow_file: ($allow_file | list),
-        read: ($read | list), read_file: ($read_file | list),
-        bypass_protection: ($bypass | list), deny: ($deny | list)
-      },
-      network: ({allow_domain: ($sites | list)} + if $routes == {} then {} else {
-        credentials: ($routes | keys_unsorted),
-        custom_credentials: $routes
-      } end)
-    }
-    + if $captures == {} then {} else {credential_capture: $captures} end
-    + if $set_vars == {} then {} else {environment: {set_vars: $set_vars}} end'
+# Agents can ask for signatures, but cannot read a private key.
+sockets=()
+sign_with_gpg() {
+  local key socket
+  command -v gpg >/dev/null || { echo "gpg is not installed"; return 1; }
+  key=$(git config user.signingKey || git config user.email) || { echo "git has no signing key or email"; return 1; }
+  [ "$(git config gpg.format || echo openpgp)" = openpgp ] || { echo "git is not set to sign with GPG"; return 1; }
+  gpgconf --launch gpg-agent || { echo "the GPG agent does not start"; return 1; }
+  # The "extra" socket is GPG's limited one: it signs and decrypts, but never exports keys.
+  socket=$(gpgconf --list-dirs agent-extra-socket)
+  [ -S "$socket" ] || { echo "the GPG agent has no extra socket"; return 1; }
+  mkdir -m 700 "$tmp/gpg"
+  gpg --batch --export "$key" > "$tmp/public" 2>/dev/null
+  [ -s "$tmp/public" ] || { echo "GPG has no key for $key"; return 1; }
+  # A separate GPG folder with only the public key; this file points it to the user's agent.
+  printf '%%Assuan%%\nsocket=%s\n' "$socket" > "$tmp/gpg/S.gpg-agent"
+  gpg --homedir "$tmp/gpg" --no-autostart --batch -q --import "$tmp/public" 2>/dev/null || { echo "the public key does not import"; return 1; }
+  printf '%s\n' "$key" > "$tmp/gpg-key"
+  printf '%s\n' "$socket" > "$tmp/gpg-socket"
 }
 
-if $print_profile; then profile; exit; fi
-command -v nono >/dev/null || die "nono is missing; run: brew install nono"
-
-unset "${unset_vars[@]}"
-tmp=$(mktemp -d)
-trap 'rm -f "$tmp/profile.json" "$tmp/npmrc"; rmdir "$tmp"' EXIT
-
-if [ -n "$npm_host" ]; then
-  # npm fills in the temporary token itself; the file holds no key.
-  # shellcheck disable=SC2016
-  printf '//%s/:_authToken=${NPM_TOKEN}\n' "$npm_host" > "$tmp/npmrc"
-  ro+=("$tmp/npmrc")
-  export NPM_CONFIG_USERCONFIG="$tmp/npmrc"
-fi
+wanted=$sign_mode
+if [ -z "$sign_mode" ]; then sign_mode=$(cat "$CONFIG_DIR/signing" 2>/dev/null || echo gpg); fi
+case "$sign_mode" in
+  gpg)
+    if problem=$(sign_with_gpg); then
+      sockets+=("$(cat "$tmp/gpg-socket")"); bypass+=("$(cat "$tmp/gpg-socket")"); rw+=("$tmp/gpg")
+      set_var GNUPGHOME "$tmp/gpg"
+      git_config gpg.format openpgp
+      git_config user.signingKey "$(cat "$tmp/gpg-key")"
+      echo "agent-fence: the agent can sign as you with your GPG key (--sign off to stop this)" >&2
+    else
+      [ -z "$wanted" ] || die "cannot sign with GPG: $problem"
+      echo "agent-fence: commits will be unsigned: $problem" >&2
+      sign_mode=off
+    fi ;;
+  key)
+    [ -f "$CONFIG_DIR/signing_key" ] || die "run 'agent-fence signing key' first"
+    ssh_agent_pid=$(ssh-agent -s -a "$tmp/ssh.sock" | sed -n 's/^SSH_AGENT_PID=\([0-9]*\);.*/\1/p')
+    SSH_AUTH_SOCK="$tmp/ssh.sock" ssh-add -q "$CONFIG_DIR/signing_key"
+    sockets+=("$tmp/ssh.sock")
+    set_var SSH_AUTH_SOCK "$tmp/ssh.sock"
+    git_config gpg.format ssh
+    git_config gpg.ssh.program ssh-keygen
+    git_config user.signingKey "key::$(cut -d' ' -f1,2 "$CONFIG_DIR/signing_key.pub")" ;;
+  off) ;;
+  *) die "bad signing mode in $CONFIG_DIR/signing; run 'agent-fence signing gpg|key|off'" ;;
+esac
+if [ "$sign_mode" = off ]; then signed=false; else signed=true; fi
+git_config commit.gpgSign "$signed"
+git_config tag.gpgSign "$signed"
 
 if [ -n "$github" ]; then
   # gh cannot read its own config in the sandbox. Only the agent gets this empty one.
-  set_vars='{"GH_CONFIG_DIR": "/var/empty"}'
-  n=0
-  git_config() { export "GIT_CONFIG_KEY_$n=$1" "GIT_CONFIG_VALUE_$n=$2"; n=$((n + 1)); export GIT_CONFIG_COUNT=$n; }
-  # The sandbox blocks ~/.ssh, so SSH remotes go through https.
+  set_var GH_CONFIG_DIR /var/empty
+  # The sandbox blocks SSH keys, so SSH remotes go through https.
   git_config url.https://github.com/.insteadOf git@github.com:
   git_config url.https://github.com/.insteadOf ssh://git@github.com/
   git_config credential.helper ''
@@ -310,6 +361,98 @@ if [ -n "$github" ]; then
   else
     git_config http.https://github.com.proactiveAuth basic
   fi
+fi
+
+# Git settings and hooks run commands outside the sandbox when the user runs git,
+# so agents can read them but not change them.
+locked_files=() locked_dirs=() locked_parents=()
+if git_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+  git_dir=$(cd "$git_dir" && pwd -P)
+  locked_files=("$git_dir" "$git_dir/config" "$git_dir/config.worktree")
+  locked_dirs=("$git_dir/hooks" "$git_dir/modules")
+  if git config core.hooksPath >/dev/null; then
+    hooks=$(git rev-parse --path-format=absolute --git-path hooks)
+    if [ -d "$hooks" ]; then hooks=$(cd "$hooks" && pwd -P); fi
+    locked_dirs+=("$hooks")
+    # Moving a parent folder away would also replace the hooks.
+    parent=$(dirname "$hooks")
+    while [[ "$parent" == "$(pwd -P)"/* ]]; do locked_parents+=("$parent"); parent=$(dirname "$parent"); done
+  fi
+fi
+
+# Never let an agent see the saved settings or the separate signing key.
+deny=()
+if [ -d "$CONFIG_DIR" ]; then deny+=("$(cd "$CONFIG_DIR" && pwd -P)"); fi
+gpg_keys="$(gpgconf --list-dirs homedir 2>/dev/null || true)/private-keys-v1.d"
+if [ -d "$gpg_keys" ]; then deny+=("$(cd "$gpg_keys" && pwd -P)"); fi
+if $block_env; then deny+=("**/.env" "**/.env.*" "**/.js.env"); fi
+# The SSH agent would let the agent use the user's SSH keys. The variable can be unset or changed, so ask macOS too.
+for socket in "${SSH_AUTH_SOCK:-}" "$(launchctl getenv SSH_AUTH_SOCK 2>/dev/null || true)"; do
+  if [ -S "$socket" ]; then deny+=("$(cd "$(dirname "$socket")" && pwd -P)/$(basename "$socket")"); fi
+done
+if $limit_net; then
+  sites+=(github.com api.github.com "*.githubusercontent.com" registry.npmjs.org registry.yarnpkg.com)
+else
+  sites=()
+fi
+
+lines() { [ $# -eq 0 ] || printf '%s\n' "$@"; }
+# Prints the existing paths of one kind: -d for folders, -f for files.
+existing() { local kind=$1 p; shift; for p in "$@"; do if test "$kind" "$p"; then echo "$p"; fi; done; }
+
+profile() {
+  jq -n \
+    --argjson routes "$routes" --argjson captures "$captures" --argjson set_vars "$set_vars" \
+    --arg allow "$(existing -d "${rw[@]}")" --arg allow_file "$(existing -f "${rw[@]}")" \
+    --arg read "$(existing -d "${ro[@]}")" --arg read_file "$(existing -f "${ro[@]}")" \
+    --arg sockets "$(lines ${sockets[@]+"${sockets[@]}"})" \
+    --arg bypass "$(lines ${bypass[@]+"${bypass[@]}"})" \
+    --arg locked_files "$(lines ${locked_files[@]+"${locked_files[@]}"})" \
+    --arg locked_dirs "$(lines ${locked_dirs[@]+"${locked_dirs[@]}"})" \
+    --arg locked_parents "$(lines ${locked_parents[@]+"${locked_parents[@]}"})" \
+    --arg deny "$(lines ${deny[@]+"${deny[@]}"})" \
+    --arg sites "$(lines ${sites[@]+"${sites[@]}"})" '
+    def list: split("\n") | map(select(. != ""));
+    {
+      extends: "default",
+      meta: {name: "agent-fence"},
+      groups: {include: ["node_runtime", "python_runtime", "git_config", "user_caches_macos"]},
+      workdir: {access: "readwrite"},
+      filesystem: {
+        allow: ($allow | list), allow_file: ($allow_file | list),
+        read: ($read | list), read_file: ($read_file | list),
+        unix_socket: ($sockets | list),
+        bypass_protection: ($bypass | list), deny: ($deny | list)
+      },
+      network: ({allow_domain: ($sites | list)} + if $routes == {} then {} else {
+        credentials: ($routes | keys_unsorted),
+        custom_credentials: $routes
+      } end),
+      environment: {
+        case_insensitive_vars: true,
+        deny_vars: ["*TOKEN*", "*KEY*", "*SECRET*", "*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "*_PAT", "*_DSN", "DATABASE_URL", "SSH_AUTH_SOCK"],
+        set_vars: $set_vars
+      },
+      unsafe_macos_seatbelt_rules: (
+        ($locked_files | list | map("(deny file-write* (literal \(@json)))"))
+        + ($locked_dirs | list | map("(deny file-write* (subpath \(@json)))"))
+        + ($locked_parents | list | map("(deny file-write-unlink (literal \(@json)))")))
+    }
+    + if $captures == {} then {} else {credential_capture: $captures} end'
+}
+
+if $print_profile; then profile; exit; fi
+command -v nono >/dev/null || die "nono is missing; run: brew install nono"
+
+# Exported GitHub tokens would replace the gh login that nono reads.
+unset GH_TOKEN GITHUB_TOKEN LITELLM_BASE_URL
+
+if [ -n "$npm_host" ]; then
+  # npm fills in the temporary token itself; the file holds no key.
+  # shellcheck disable=SC2016
+  printf '//%s/:_authToken=${NPM_TOKEN}\n' "$npm_host" > "$tmp/npmrc"
+  ro+=("$tmp/npmrc")
+  export NPM_CONFIG_USERCONFIG="$tmp/npmrc"
 fi
 
 profile > "$tmp/profile.json"

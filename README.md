@@ -67,7 +67,11 @@ rm ~/.config/agent-fence/secrets/jira.json
 
 ## GitHub
 
-`--with github` uses your `gh` login, so there is nothing to add. It works only for the repo in the `origin` remote, which is printed at the start. Check it: an agent can edit `origin` during a run.
+```bash
+agent-fence --with github:OWNER/REPO claude
+```
+
+This uses your `gh` login, so there is nothing to add. It works only for the repo you name.
 
 - **Allowed:** read the repo, fetch, push, open PRs, and comment.
 - **No login for:** other private repos, merging, reviewing, deleting, releases, settings, and GraphQL.
@@ -82,6 +86,44 @@ gh api repos/OWNER/REPO/pulls -f title="..." -f head=my-branch -f base=main -f b
 
 **Protect your `main` branch on GitHub.** The tool cannot tell branches apart, so an agent can push to any branch that GitHub lets you push to. It can also change CI workflow files.
 
+## What agents cannot reach
+
+- **Git settings and hooks.** They can run commands outside the sandbox later, so agents can read but not change them. Commit, branch, fetch and push work. `git config`, `git remote add` and branch tracking do not. Use `git push origin HEAD` instead of `git push -u`; with `-u`, the push works but tracking is not saved.
+- **Private signing keys.** Agents can ask for signatures, but cannot read a key. See [Signed commits](#signed-commits).
+- **SSH keys**, including through the SSH agent.
+- **Exported variables with key-like names**, such as `*TOKEN*`, `*KEY*`, `*SECRET*` and `*PASSWORD*`. A key with an unusual name can still get through. This also removes keys you export for Claude or Cursor, so log in to them instead.
+
+## Signed commits
+
+> **Warning: by default, agents can sign commits as you with your GPG key.**
+>
+> - A hijacked agent can sign anything as you, and GitHub shows it as **Verified**.
+> - While GPG remembers your passphrase, or if it is saved in Keychain, you see no prompt.
+> - If your key can also decrypt, the agent may be able to decrypt files it can read.
+> - "Verified" no longer means that you reviewed the commit.
+>
+> Use `--sign off` for untrusted work.
+
+| Setting | Who signs | Notes |
+|---|---|---|
+| `agent-fence signing gpg` (default) | The agent, with your GPG key | Commits are unsigned, with a message, if GPG is not set up |
+| `agent-fence signing key` | The agent, with its own key | Still **Verified** as you, but you can revoke this key alone. It cannot decrypt. |
+| `agent-fence signing off` | Nobody | Sign them yourself with `agent-fence sign` |
+
+The setting is saved. To change it for one run, use `--sign gpg`, `--sign key` or `--sign off`.
+
+Agents never see a private key. They reach only GPG's limited socket, which does not export keys, or a private SSH agent that stops with the run.
+
+### Sign after a review
+
+```bash
+agent-fence --sign off claude     # tell the agent to commit but not push
+agent-fence sign                  # in your own terminal
+git push -u origin HEAD
+```
+
+`sign` lists the commits that you have not pushed, asks once, and signs them with your normal Git signing key. Commits that are already pushed stay as they are, because signing changes commit IDs.
+
 ## Not supported
 
 The tool can hide only keys that are sent in web request headers. It does not support:
@@ -95,6 +137,7 @@ The tool can hide only keys that are sent in web request headers. It does not su
 
 ## Limits
 
+- **Review changes before you run anything.** Agents can change project files that you run later, such as `package.json` scripts, build files or `.husky/pre-commit`. Those run outside the sandbox.
 - By default the agent can read project `.env` files and reach any site. Turn on both options for untrusted work.
 - The agent can still use every key you turn on, including spending through LiteLLM. Use keys with small permissions, a budget and an expiry date.
 - The agent can read and change its own folder (such as `~/.pi`), including logins stored there. A change there also affects later runs outside the sandbox.
@@ -105,5 +148,6 @@ The tool can hide only keys that are sent in web request headers. It does not su
 ## Test
 
 ```bash
+brew install shellcheck   # optional
 ./test.sh
 ```

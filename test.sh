@@ -4,7 +4,10 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 t=$(cd "$(mktemp -d)" && pwd -P)
-trap 'kill "${server:-}" 2>/dev/null' EXIT
+trap 'kill "${server:-}" 2>/dev/null; gpgconf --kill gpg-agent' EXIT
+# A throwaway GPG key, so the tests never use yours.
+export GNUPGHOME="$t/gnupg"; mkdir -m 700 "$GNUPGHOME"
+gpg --batch -q --passphrase '' --quick-gen-key 'Test <test@example.com>' ed25519 sign never 2>/dev/null
 mkdir -p "$t/bin" "$t/project/bin" "$t/config/agent-fence"
 fails=0
 check() { if grep -qE -- "$3" "$2"; then echo "ok    $1"; else echo "FAIL  $1"; sed 's/^/      /' "$2"; fails=$((fails + 1)); fi; }
@@ -40,6 +43,33 @@ exit 7
 SH
 cat > "$t/project/bin/claude" <<'SH'
 #!/bin/bash
+env | grep 'leak-'
+if [ "${1:-}" = tamper ]; then
+  try() { local n=$1; shift; if "$@" >/dev/null 2>&1; then echo "$n: worked"; else echo "$n: failed"; fi; }
+  echo b >> a.txt
+  try commit git commit -qam second
+  try branch git switch -qc feature
+  echo c >> a.txt
+  try stash git stash
+  try origin git remote set-url origin https://github.com/acme/other
+  try fsmonitor git config core.fsmonitor x
+  try config sh -c 'echo x >> .git/config'
+  try hook sh -c 'echo x > .git/hooks/pre-commit'
+  try husky sh -c 'echo x > .husky/_/pre-commit'
+  try move-husky mv .husky husky2
+  try move-hooks mv .husky/_ .husky/z
+  try move-git mv .git git2
+  try ssh-agent env SSH_AUTH_SOCK="$2" ssh-add -l
+  exit
+fi
+if [ "${1:-}" = commit ]; then
+  echo "$2" > signed.txt; git add signed.txt; git commit -qm "$2"
+  echo "signature: $(git cat-file commit HEAD | grep -oE 'BEGIN (PGP|SSH) SIGNATURE')"
+  echo "ssh key file: $(cat "$3/agent-fence/signing_key" 2>&1 | head -1)"
+  echo "gpg keys: $(ls "$4/private-keys-v1.d" 2>&1 | head -1)"
+  echo "gpg export: $(gpg --batch --export-secret-keys 2>&1 | tr '\n' ' ')"
+  exit
+fi
 [ "${1:-}" = secrets ] || exec "$(dirname "$0")/pi" "$@"
 env | grep -E '^(JIRA_TOKEN|SENTRY_AUTH_TOKEN|MYAPI_API_KEY|GH_TOKEN|GITHUB_TOKEN|NPM_TOKEN)=' | sort
 echo "npmrc: $(cat "$NPM_CONFIG_USERCONFIG" 2>&1)"
@@ -69,10 +99,14 @@ gitreq POST /acme/app/git-receive-pack
 gitreq GET '/acme/other.git/info/refs?service=git-upload-pack'
 SH
 chmod +x "$t/bin/"* "$t/project/bin/"*
-echo A=1 > "$t/project/.env"; echo B=2 > "$t/project/.js.env"
+echo a > "$t/project/a.txt"; echo A=1 > "$t/project/.env"; echo B=2 > "$t/project/.js.env"
 cd "$t/project" || exit 1
-git init -q . && git remote add origin git@github.com:acme/app.git
+git init -q -b base . && git remote add origin git@github.com:acme/app.git
+git config user.signingKey test@example.com; git config user.email test@example.com; git config gpg.format openpgp
+git config core.hooksPath .husky/_ && mkdir -p .husky/_
+git add a.txt && git -c commit.gpgSign=false commit -qm first
 export XDG_CONFIG_HOME="$t/config" PATH="$t/bin:$t/project/bin:$PATH" LITELLM_API_KEY=sk-exported GITHUB_TOKEN=gh-exported
+export AWS_SECRET_ACCESS_KEY=leak-1 OPENAI_API_KEY=leak-2 my_password=leak-3
 fence() { local out=$1; shift; "$here/agent-fence" "$@" > "$t/$out" 2>&1 < /dev/null; echo "exit: $?" >> "$t/$out"; }
 
 TEST_KEY_litellm=sk-real-fake fence default pi hello & a=$!
@@ -85,9 +119,11 @@ for args in "jira --host $url" "sentry --host $url" "npm --host $url" "myapi --h
 done
 export TEST_KEY_jira=me@x.com:sk-jira TEST_KEY_sentry=sk-sentry TEST_KEY_npm=sk-npm TEST_KEY_myapi=sk-myapi
 TEST_KEY_github_api=sk-gh TEST_KEY_github_git=x-access-token:sk-gh \
-  fence secrets --with jira --with sentry --with npm --with myapi --with github claude secrets & e=$!
+  fence secrets --with jira --with sentry --with npm --with myapi --with github:acme/app claude secrets & e=$!
 fence without claude secrets & f=$!
+socket=$(launchctl getenv SSH_AUTH_SOCK)
 wait $a $b $c $d $e $f
+fence tamper claude tamper "$socket"
 
 check "agent gets a temporary token" "$t/default" '^key: [0-9a-f]{64}$'
 check "request reaches LiteLLM" "$t/default" '^call: reply'
@@ -136,8 +172,84 @@ fence bad6 --with ../url pi; check "secret name cannot be a path" "$t/bad6" 'bad
 fence bad7 add github; check "add github explains itself" "$t/bad7" 'uses your gh login'
 fence bad8 add other; check "add needs a host" "$t/bad8" 'needs --host'
 fence bad9 add other --host http://api.example.com; check "add rejects plain http" "$t/bad9" 'use an https'
-git remote set-url origin https://github.com/acme/web.app; fence remote1 --with github --print-profile claude
-check "HTTPS remote is read" "$t/remote1" 'GitHub access to acme/web.app only'
-git remote set-url origin https://gitlab.com/acme/app; fence remote2 --with github --print-profile claude
-check "other Git hosts are rejected" "$t/remote2" 'not a GitHub repo'
-[ "$fails" -eq 0 ] && echo "All passed" || { echo "$fails failed"; exit 1; }
+fence bad10 --with github pi; check "--with github needs a repo" "$t/bad10" 'name the repo'
+for name in acme acme/. acme/.. acme/app/x 'acme/a;b' acme/a%2fb 'acme/*' /app ''; do
+  fence badrepo --with "github:$name" pi; check "repo name '$name' is rejected" "$t/badrepo" 'bad repo name'
+done
+
+for w in commit branch stash; do check "agent can still $w" "$t/tamper" "^$w: worked$"; done
+for w in origin fsmonitor config hook husky move-husky move-hooks move-git; do check "agent cannot change git: $w" "$t/tamper" "^$w: failed$"; done
+if [ -S "$socket" ]; then
+  # ssh-add exits 2 when it cannot reach the SSH agent.
+  SSH_AUTH_SOCK=$socket ssh-add -l >/dev/null 2>&1; [ $? -ne 2 ] || echo "skip  SSH agent is not running outside the sandbox"
+  check "agent cannot use SSH keys" "$t/tamper" '^ssh-agent: failed$'
+else echo "skip  no SSH agent socket"; fi
+if grep -q leak- "$t/default" "$t/claude" "$t/secrets" "$t/without" "$t/tamper"; then echo "FAIL  exported keys stay out"; fails=$((fails + 1)); else echo "ok    exported keys stay out"; fi
+
+printf '#!/bin/bash\nexit 1\n' > "$t/bin/security"
+fence addfail add myapi --host https://new.example.com
+if [ -e "$t/config/agent-fence/secrets/myapi.json" ]; then echo "FAIL  failed add leaves no settings"; fails=$((fails + 1)); else echo "ok    failed add leaves no settings"; fi
+
+for agent in pi codex claude cursor; do
+  "$here/agent-fence" --with github:acme/app --with jira --block-env --limit-net --print-profile "$agent" > "$t/$agent.json"
+  nono profile validate --strict "$t/$agent.json" > "$t/validate" 2>&1; check "$agent profile is valid" "$t/validate" 'Result: valid'
+done
+jq -r '.network.custom_credentials | .github_api, .github_git | .upstream as $u | .endpoint_rules[] | "\(.method) \($u)\(.path)"' "$t/claude.json" > "$t/rules"
+cat > "$t/expected" <<'RULES'
+GET https://api.github.com/repos/acme/app
+GET https://api.github.com/repos/acme/app/**
+POST https://api.github.com/repos/acme/app/pulls
+POST https://api.github.com/repos/acme/app/issues/*/comments
+POST https://api.github.com/repos/acme/app/pulls/*/comments
+POST https://api.github.com/repos/acme/app/pulls/*/comments/*/replies
+GET https://github.com/acme/app/info/refs
+POST https://github.com/acme/app/git-upload-pack
+POST https://github.com/acme/app/git-receive-pack
+GET https://github.com/acme/app.git/info/refs
+POST https://github.com/acme/app.git/git-upload-pack
+POST https://github.com/acme/app.git/git-receive-pack
+RULES
+if diff "$t/expected" "$t/rules"; then echo "ok    GitHub rules are exactly as expected"; else echo "FAIL  GitHub rules are exactly as expected"; fails=$((fails + 1)); fi
+
+printf '#!/bin/bash\necho sk-real-fake\n' > "$t/bin/security"
+cfg="$t/config"
+fence gpg claude commit gpg "$cfg" "$GNUPGHOME"
+check "agents sign with GPG by default" "$t/gpg" '^signature: BEGIN PGP SIGNATURE$'
+check "the user is told about it" "$t/gpg" 'can sign as you'
+check "agent cannot read GPG private keys" "$t/gpg" '^gpg keys: .*not permitted'
+check "agent cannot export GPG private keys" "$t/gpg" '^gpg export: .*(Forbidden|nothing exported)'
+if git verify-commit HEAD 2>/dev/null; then echo "ok    the GPG signature is valid"; else echo "FAIL  the GPG signature is valid"; fails=$((fails + 1)); fi
+fence unsigned --sign off claude commit off "$cfg" "$GNUPGHOME"; check "--sign off makes unsigned commits" "$t/unsigned" '^signature: $'
+fence nokey --sign key claude; check "--sign key needs a key" "$t/nokey" "run 'agent-fence signing key'"
+fence signing signing key; check "signing key prints the public key" "$t/signing" '^ssh-ed25519 '
+fence sshsign claude commit key "$cfg" "$GNUPGHOME"
+check "agents sign with their own key" "$t/sshsign" '^signature: BEGIN SSH SIGNATURE$'
+check "agent cannot read its signing key" "$t/sshsign" '^ssh key file: .*not permitted'
+fence signoff signing off; fence unsigned2 claude commit off2 "$cfg" "$GNUPGHOME"; check "signing off is remembered" "$t/unsigned2" '^signature: $'
+fence signgpg signing gpg; git config user.signingKey nobody@example.com
+fence missing claude commit missing "$cfg" "$GNUPGHOME"; check "a missing GPG key gives a warning, not a failure" "$t/missing" 'commits will be unsigned: GPG has no key'
+fence missing2 --sign gpg claude; check "--sign gpg fails if GPG cannot sign" "$t/missing2" 'cannot sign with GPG'
+if pgrep -f "ssh-agent -s -a $TMPDIR" >/dev/null; then echo "FAIL  no SSH agent is left running"; fails=$((fails + 1)); else echo "ok    no SSH agent is left running"; fi
+
+# "sign" with a throwaway SSH key, so no GPG prompt opens.
+ssh-keygen -q -t ed25519 -N '' -f "$t/key"
+git init -q -b base "$t/sign"; cd "$t/sign" || exit 1
+git config gpg.format ssh; git config user.signingKey "$t/key"; git config commit.gpgSign false
+commit() { echo "$1" >> "$1.txt"; git add .; git commit -qm "$1"; }
+signed() { git log --reverse --format=%H | while read -r h; do git cat-file commit "$h" | grep -c 'BEGIN SSH SIGNATURE'; done | tr -d '\n'; }
+is() { if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: got $2, want $3"; fails=$((fails + 1)); fi; }
+commit one; git update-ref refs/remotes/origin/base HEAD; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/base
+git switch -qc feature; commit two; commit three
+echo n | "$here/agent-fence" sign > "$t/sign.out" 2>&1; is "sign does nothing without a yes" "$(signed)" 000
+echo y | "$here/agent-fence" sign > "$t/sign.out" 2>&1; is "sign signs only the new commits" "$(signed)" 011
+check "sign lists the commits" "$t/sign.out" 'three$'
+git update-ref refs/remotes/origin/feature HEAD; pushed=$(git rev-parse HEAD); commit four
+echo y | "$here/agent-fence" sign > "$t/sign.out" 2>&1; is "sign leaves pushed commits alone" "$(signed) $(git rev-parse HEAD~1)" "0111 $pushed"
+git update-ref refs/remotes/origin/feature HEAD
+"$here/agent-fence" sign > "$t/sign.out" 2>&1 < /dev/null; check "sign reports when there is nothing to do" "$t/sign.out" 'no new commits'
+
+if command -v shellcheck >/dev/null; then
+  if shellcheck "$here/agent-fence" "$here/test.sh"; then echo "ok    shellcheck"; else echo "FAIL  shellcheck"; fails=$((fails + 1)); fi
+else echo "skip  shellcheck is not installed"; fi
+if [ "$fails" -gt 0 ]; then echo "$fails failed"; exit 1; fi
+echo "All passed"
