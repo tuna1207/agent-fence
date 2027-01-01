@@ -202,6 +202,21 @@ for dir in "$HOME" /; do
   (cd "$dir" && fence nohome claude); check "$dir is refused with a clear error" "$t/nohome" "^agent-fence: cannot run in $dir: "
   if grep -q 'sign as you' "$t/nohome"; then echo "FAIL  $dir is refused before signing starts"; fails=$((fails + 1)); fi
 done
+# A fake nono that only reports a version.
+mkdir "$t/fakenono"
+# shellcheck disable=SC2016
+printf '#!/bin/bash\nif [ "$1" = --version ]; then echo "$FAKE_NONO"; else echo "nono ran"; fi\n' > "$t/fakenono/nono"
+chmod +x "$t/fakenono/nono"
+for v in "nono 0.83.9" "nono 0.9.0" "nono 0.84.0-rc1" ""; do
+  FAKE_NONO="$v" PATH="$t/fakenono:$PATH" fence oldnono --sign off claude
+  check "nono version '$v' is refused" "$t/oldnono" 'is too old; agent-fence needs .* brew upgrade nono'
+done
+for v in "nono 0.84.0" "nono 0.100.0" "nono 1.0.0"; do
+  FAKE_NONO="$v" PATH="$t/fakenono:$PATH" fence newnono --sign off claude
+  check "nono version '$v' is accepted" "$t/newnono" '^nono ran$'
+done
+FAKE_NONO="nono 0.1.0" PATH="$t/fakenono:$PATH" fence plainnono --no-sandbox pi
+check "--no-sandbox ignores the nono version" "$t/plainnono" '^key: sk-real-fake$'
 fence noreadpath --read "$t/nope" pi; check "--read rejects a missing path" "$t/noreadpath" 'needs an existing file or folder'
 fence noreadbox --keychain-only --read "$outside" pi; check "--keychain-only rejects --read" "$t/noreadbox" 'has no sandbox'
 fence bad3 nope; check "unknown agent is rejected" "$t/bad3" 'unknown agent'

@@ -1,8 +1,10 @@
 # agent-fence
 
-Run coding agents on macOS without giving them your LiteLLM key or other web API keys.
+A ready-made [nono](https://github.com/nolabs-ai/nono) setup for running coding agents on macOS without giving them your LiteLLM key or other web API keys.
 
-Keys stay in macOS Keychain, or in [1Password](#1password) if you choose. [nono](https://github.com/nolabs-ai/nono) runs the agent in the macOS sandbox and gives it a temporary token. A local proxy outside the sandbox swaps each token for the real key.
+**nono does the security work:** it runs the agent in the macOS sandbox and gives it a temporary token. Its proxy, outside the sandbox, swaps each token for the real key. Keys stay in macOS Keychain, or in [1Password](#1password) if you choose.
+
+**agent-fence does the setup:** it writes the nono profile for each run, with rules for LiteLLM, GitHub, Jira, Sentry, npm and commit signing. It is not a sandbox of its own. If you need other agents, other systems or your own rules, use nono directly.
 
 | Agent | Uses LiteLLM | Notes |
 |---|---|---|
@@ -13,7 +15,7 @@ Keys stay in macOS Keychain, or in [1Password](#1password) if you choose. [nono]
 
 ## Install
 
-You need `git` and `jq`. The sandbox also needs `nono`; `--no-sandbox` works without it.
+You need `git` and `jq`. The sandbox also needs `nono` 0.84.0 or later, and refuses to run with an older one; `--no-sandbox` works without it.
 
 ```bash
 brew install nono
@@ -117,6 +119,21 @@ gh api repos/OWNER/REPO/pulls -f title="..." -f head=my-branch -f base=main -f b
 
 **Protect your `main` branch on GitHub.** The tool cannot tell branches apart, so an agent can push to any branch that GitHub lets you push to. It can also change CI workflow files.
 
+## Limit your keys
+
+nono handles your real keys, and agents can use every key you turn on. If either is compromised, only the limits on the key itself still hold. Set them where you create the key:
+
+| Key | Set |
+|---|---|
+| LiteLLM | A key only for agents, with a budget, an expiry date and only the models you need |
+| GitHub | `--with github:OWNER/REPO` limits the agent, not your `gh` login, which may reach all your repos. Protect important branches. |
+| Jira | An expiry date. The GET-only limit comes from nono; the token itself may be able to write. |
+| Sentry | Read-only permissions |
+| npm | A read-only token with an expiry date |
+| Any other | The smallest permissions and the shortest life the service offers |
+
+If you think a key has leaked, revoke it at the service. Removing it from Keychain is not enough.
+
 ## What agents cannot reach
 
 - **Git settings and hooks.** They can run commands outside the sandbox later, so agents can read but not change them. Commit, branch, fetch and push work. `git config`, `git remote add` and branch tracking do not. Use `git push origin HEAD` instead of `git push -u`; with `-u`, the push works but tracking is not saved.
@@ -204,7 +221,7 @@ The tool can hide only keys that are sent in web request headers. It does not su
 
 - **Review changes before you run anything.** Agents can change project files that you run later, such as `package.json` scripts, build files or `.husky/pre-commit`. Those run outside the sandbox.
 - By default the agent can read project `.env` files and reach any site. Turn on both options for untrusted work.
-- The agent can still use every key you turn on, including spending through LiteLLM. Use keys with small permissions, a budget and an expiry date.
+- The agent can still use every key you turn on, including spending through LiteLLM. See [Limit your keys](#limit-your-keys).
 - The agent can read and change its own folder (such as `~/.pi`), including logins stored there. A change there also affects later runs outside the sandbox.
 - `--no-sandbox` (or `--keychain-only`) hides the key from files and shell history only. The agent can read it.
 - Cursor can ask Keychain for any saved key. macOS shows a prompt first.
