@@ -41,7 +41,7 @@ agent-fence --site jira.example.com codex   # approve one more site
 agent-fence --no-sandbox pi                 # no sandbox; the agent gets the real key
 ```
 
-Run it in a project folder, not in `~`, `/`, `/Users` or `~/.local`: nono refuses folders that contain its own files. For quick chats, use an empty folder such as `~/scratch`.
+Run it in a project folder, not in `~`, `/`, `/Users` or `~/.local`: nono refuses folders that contain its own files. For quick chats, use an empty folder such as `~/scratch`. `--no-sandbox` has no such limit, but the agent then gets your real key and can reach all your files.
 
 Options go before the agent name. Everything after it goes to the agent.
 
