@@ -40,6 +40,7 @@ Options:
   --with github:OWNER/REPO
                    use your gh login, for that repo only
   --github-full    use your gh login for everything it can reach
+  --read PATH      let the agent read another file or folder (repeatable)
   --block-env      block .env, .env.* and .js.env files in the project
   --limit-net      allow only approved sites
   --site HOST      approve one more site (repeatable, turns on --limit-net)
@@ -169,11 +170,16 @@ sign() {
 }
 
 block_env=false limit_net=false no_sandbox=false print_profile=false github='' repo='' sign_mode=''
-sites=() secrets=()
+sites=() secrets=() reads=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --block-env) block_env=true ;;
     --limit-net) limit_net=true ;;
+    --read)
+      [ -e "${2:-}" ] || die "--read needs an existing file or folder: ${2:-}"
+      # The sandbox checks real paths, so resolve a relative path or a link to a folder.
+      if [ -d "$2" ]; then reads+=("$(cd "$2" && pwd -P)"); else reads+=("$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"); fi
+      shift ;;
     --site) [ -n "${2:-}" ] || die "--site needs a host"; sites+=("$2"); limit_net=true; shift ;;
     --with)
       [ -n "${2:-}" ] || die "--with needs a name"
@@ -243,6 +249,7 @@ case "$agent" in
     cmd=(cursor-agent "$@") ;;
   *) die "unknown agent: $agent (use pi, codex, claude or cursor)" ;;
 esac
+ro+=(${reads[@]+"${reads[@]}"})
 
 url=
 if $uses_litellm; then
@@ -258,7 +265,7 @@ find_op() { op_bin=$(command -v op) || die "1Password CLI is missing; run: brew 
 
 if $no_sandbox; then
   $uses_litellm || die "--no-sandbox is for pi and codex; $agent does not use the LiteLLM key"
-  if $block_env || $limit_net || $print_profile; then die "--no-sandbox has no sandbox, so it cannot block files or sites"; fi
+  if $block_env || $limit_net || $print_profile || [ ${#reads[@]} -gt 0 ]; then die "--no-sandbox has no sandbox, so it cannot block files or sites"; fi
   if [ -n "$github" ] || [ ${#secrets[@]} -gt 0 ]; then die "--no-sandbox works only with the LiteLLM key"; fi
   [ -z "$sign_mode" ] || die "--no-sandbox has no sandbox; git uses your own signing settings"
   [ -z "${BW_SESSION:-}" ] || echo "agent-fence: the agent gets BW_SESSION and can read your Bitwarden vault (run 'bw lock' first)" >&2
