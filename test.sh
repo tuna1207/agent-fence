@@ -198,6 +198,10 @@ for bad in '\n' '' 'http://llm.example.com\n'; do
   ask "$bad" refused; check "setup rejects a typed '$bad'" "$t/refused.log" 'use an https'
 done
 if [ -e "$t/refused/agent-fence/url" ]; then echo "FAIL  a rejected address saves nothing"; fails=$((fails + 1)); else echo "ok    a rejected address saves nothing"; fi
+for dir in "$HOME" /; do
+  (cd "$dir" && fence nohome claude); check "$dir is refused with a clear error" "$t/nohome" "^agent-fence: cannot run in $dir: "
+  if grep -q 'sign as you' "$t/nohome"; then echo "FAIL  $dir is refused before signing starts"; fails=$((fails + 1)); fi
+done
 fence noreadpath --read "$t/nope" pi; check "--read rejects a missing path" "$t/noreadpath" 'needs an existing file or folder'
 fence noreadbox --keychain-only --read "$outside" pi; check "--keychain-only rejects --read" "$t/noreadbox" 'has no sandbox'
 fence bad3 nope; check "unknown agent is rejected" "$t/bad3" 'unknown agent'

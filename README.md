@@ -41,6 +41,8 @@ agent-fence --site jira.example.com codex   # approve one more site
 agent-fence --no-sandbox pi                 # no sandbox; the agent gets the real key
 ```
 
+Run it in a project folder, not in `~`, `/`, `/Users` or `~/.local`: nono refuses folders that contain its own files. For quick chats, use an empty folder such as `~/scratch`.
+
 Options go before the agent name. Everything after it goes to the agent.
 
 To make options permanent, use an alias: `alias pif='agent-fence --block-env --limit-net pi'`

@@ -279,6 +279,15 @@ if $no_sandbox; then
   exec "${cmd[@]}"
 fi
 
+# nono refuses a project folder that overlaps its own state folder, such as the home folder.
+if ! $print_profile; then
+  here=$(pwd -P) state="${XDG_STATE_HOME:-$HOME/.local/state}"
+  if [ -d "$state" ]; then state=$(cd "$state" && pwd -P); fi
+  if [[ "$state/nono/" == "${here%/}"/* || "$here/" == "$state/nono"/* ]]; then
+    die "cannot run in $here: it contains or is inside nono's own folder. cd into a project folder first, for example: mkdir -p ~/scratch && cd ~/scratch"
+  fi
+fi
+
 tmp=$(cd "$(mktemp -d)" && pwd -P)
 ssh_agent_pid=
 cleanup() {
