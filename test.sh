@@ -4,7 +4,9 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 t=$(cd "$(mktemp -d)" && pwd -P)
-trap 'kill "${server:-}" 2>/dev/null; gpgconf --kill gpg-agent' EXIT
+# Agents can already write to $TMPDIR, so the --read tests need a folder outside it.
+outside=$(mktemp -d "$HOME/.agent-fence-test.XXXXXX")
+trap 'kill "${server:-}" 2>/dev/null; gpgconf --kill gpg-agent; rm -rf "$outside"' EXIT
 # A throwaway GPG key, so the tests never use yours.
 export GNUPGHOME="$t/gnupg"; mkdir -m 700 "$GNUPGHOME"
 gpg --batch -q --passphrase '' --quick-gen-key 'Test <test@example.com>' ed25519 sign never 2>/dev/null
@@ -132,7 +134,20 @@ fence without claude secrets & f=$!
 socket=$(launchctl getenv SSH_AUTH_SOCK)
 wait $a $b $c $d $e $f
 fence tamper claude tamper "$socket"
+# A linked config: the agent needs to read the target, but not change it.
+echo from-dotfiles > "$outside/settings"; ln -s "$outside/settings" settings.link
+cat > "$t/project/bin/codex" <<'SH'
+#!/bin/bash
+echo "read: $(cat settings.link 2>&1)"
+if echo x 2>/dev/null >> settings.link; then echo "write: worked"; else echo "write: failed"; fi
+SH
+chmod +x "$t/project/bin/codex"
+TEST_KEY_litellm=sk-real-fake fence noread codex
+TEST_KEY_litellm=sk-real-fake fence read --read "$outside" codex
 
+check "a linked file outside the project is closed" "$t/noread" '^read: .*not permitted'
+check "--read opens it" "$t/read" '^read: from-dotfiles$'
+check "--read does not allow writes" "$t/read" '^write: failed$'
 check "agent gets a temporary token" "$t/default" '^key: [0-9a-f]{64}$'
 check "request reaches LiteLLM" "$t/default" '^call: reply'
 check "LiteLLM gets the real key" "$t/server.log" '^GET /v1/models Bearer sk-real-fake '
@@ -183,6 +198,8 @@ for bad in '\n' '' 'http://llm.example.com\n'; do
   ask "$bad" refused; check "setup rejects a typed '$bad'" "$t/refused.log" 'use an https'
 done
 if [ -e "$t/refused/agent-fence/url" ]; then echo "FAIL  a rejected address saves nothing"; fails=$((fails + 1)); else echo "ok    a rejected address saves nothing"; fi
+fence noreadpath --read "$t/nope" pi; check "--read rejects a missing path" "$t/noreadpath" 'needs an existing file or folder'
+fence noreadbox --keychain-only --read "$outside" pi; check "--keychain-only rejects --read" "$t/noreadbox" 'has no sandbox'
 fence bad3 nope; check "unknown agent is rejected" "$t/bad3" 'unknown agent'
 fence bad4 --keychain-only --with jira pi; check "--keychain-only rejects --with" "$t/bad4" 'only with the LiteLLM key'
 fence bad5 --with nope pi; check "unknown secret is rejected" "$t/bad5" "run 'agent-fence add nope'"

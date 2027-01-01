@@ -35,6 +35,7 @@ To update, run `install.sh` again. It shows what changed and asks before it inst
 ```bash
 agent-fence pi                              # sandbox, all files in the project, all sites
 agent-fence --block-env pi                  # also block .env, .env.* and .js.env
+agent-fence --read ~/dotfiles/pi pi         # also read this folder
 agent-fence --limit-net claude              # also allow only approved sites
 agent-fence --site jira.example.com codex   # approve one more site
 agent-fence --no-sandbox pi                 # no sandbox; the agent gets the real key
@@ -43,6 +44,8 @@ agent-fence --no-sandbox pi                 # no sandbox; the agent gets the rea
 Options go before the agent name. Everything after it goes to the agent.
 
 To make options permanent, use an alias: `alias pif='agent-fence --block-env --limit-net pi'`
+
+**Linked config files:** if files in the agent's folder, such as `~/.pi/agent/settings.json`, are symlinks to another folder, the agent gets `EPERM` until you add that folder with `--read`. It can read but not change the files there, so the agent cannot save settings. It can still replace the links themselves.
 
 ## 1Password
 
