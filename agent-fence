@@ -6,6 +6,8 @@ SERVICE='agent-fence'
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-fence"
 URL_FILE="$CONFIG_DIR/url"
 REF_FILE="$CONFIG_DIR/litellm.op"
+# Raise this when a nono security fix affects agent-fence.
+NONO_MIN=0.84.0
 # Prints the value of an op:// address. $0 is op, $1 the address. script gives op a new terminal
 # session, so your 1Password approval does not carry over to this terminal or the agent.
 # shellcheck disable=SC2016
@@ -279,8 +281,12 @@ if $no_sandbox; then
   exec "${cmd[@]}"
 fi
 
-# nono refuses a project folder that overlaps its own state folder, such as the home folder.
 if ! $print_profile; then
+  command -v nono >/dev/null || die "nono is missing; run: brew install nono"
+  nono_version=$(nono --version 2>/dev/null | sed -n 's/^nono \([0-9][0-9.]*\)$/\1/p') || true
+  printf '%s\n' "$NONO_MIN" "$nono_version" | sort -V -C ||
+    die "nono ${nono_version:-(unknown version)} is too old; agent-fence needs $NONO_MIN or later. Run: brew upgrade nono"
+  # nono refuses a project folder that overlaps its own state folder, such as the home folder.
   here=$(pwd -P) state="${XDG_STATE_HOME:-$HOME/.local/state}"
   if [ -d "$state" ]; then state=$(cd "$state" && pwd -P); fi
   if [[ "$state/nono/" == "${here%/}"/* || "$here/" == "$state/nono"/* ]]; then
@@ -509,7 +515,6 @@ profile() {
 }
 
 if $print_profile; then profile; exit; fi
-command -v nono >/dev/null || die "nono is missing; run: brew install nono"
 
 # Exported GitHub tokens would replace the gh login that nono reads.
 unset GH_TOKEN GITHUB_TOKEN LITELLM_BASE_URL
